@@ -15,14 +15,13 @@ suite('TurboFileRecycleBinInteraction', () => {
 		const editor = readEditor();
 		const css = readCss();
 		const renderPane = editor.slice(editor.indexOf('private renderPane('), editor.indexOf('private renderDeviceSelect('));
-		const hiddenTrashToolbarActions = renderPane.slice(renderPane.indexOf('if (!state.trashMode.active)'), renderPane.indexOf("this.appendToolbarButton(toolbar, Codicon.copy, '复制当前路径'"));
 		const trashExtras = renderPane.slice(renderPane.indexOf('if (state.trashMode.active)'));
 
 		assert.deepStrictEqual({
 			normalRow: !editor.includes("row.classList.add('is-trash-item')") && editor.includes('size.textContent = item.size;'),
 			normalToolbar: renderPane.indexOf('this.appendPaneSortButton(toolbar, side);') < renderPane.indexOf('if (state.trashMode.active)'),
-			normalActions: ['appendDragOperationButton', "'搜索'", "'复制当前路径'", "'展开图片'", "'打开终端'"].every(value => renderPane.includes(value)),
-			hidesDeleteAndRecycleButtons: hiddenTrashToolbarActions.includes("'删除选中项'") && hiddenTrashToolbarActions.includes('appendRecycleBinButton'),
+			normalActions: ['appendDragOperationButton', 'this.searchInPane(side)', "'复制当前路径'", "'展开图片'", "'打开终端'"].every(value => renderPane.includes(value)),
+			hidesRecycleButton: /if \(!state\.trashMode\.active\) \{\s*this\.appendRecycleBinButton\(toolbar, side\);\s*\}/.test(renderPane),
 			backRestoreAndEmptyAreAdded: trashExtras.includes('Codicon.arrowLeft') && trashExtras.includes('Codicon.discard') && trashExtras.includes('Codicon.clearAll'),
 			normalDrag: editor.includes('if (item.path && !item.parent && !renaming) {'),
 			sortedOnLoad: /state\.items = this\.sortPaneItems\(side, mapTurboFileTrashItemsToRows\(listing\.items\)/.test(editor),
@@ -31,7 +30,7 @@ suite('TurboFileRecycleBinInteraction', () => {
 			normalRow: true,
 			normalToolbar: true,
 			normalActions: true,
-			hidesDeleteAndRecycleButtons: true,
+			hidesRecycleButton: true,
 			backRestoreAndEmptyAreAdded: true,
 			normalDrag: true,
 			sortedOnLoad: true,

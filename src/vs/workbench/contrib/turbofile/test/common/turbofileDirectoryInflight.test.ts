@@ -11,18 +11,20 @@ suite('TurboFileDirectoryInflightTracker', () => {
 		const tracker = new TurboFileDirectoryInflightTracker<string>();
 		const prefetch = new Promise<string>(() => undefined);
 
-		tracker.set('device:/path', 'prefetch', prefetch);
+		tracker.set('device:/path', false, prefetch);
 
-		assert.strictEqual(tracker.getReusable('device:/path', 'foreground'), prefetch);
+		assert.strictEqual(tracker.getReusable('device:/path', false), prefetch);
+		assert.strictEqual(tracker.getReusable('device:/path', true), undefined);
 	});
 
 	test('foreground directory loads reuse foreground requests', () => {
 		const tracker = new TurboFileDirectoryInflightTracker<string>();
 		const foreground = Promise.resolve('ok');
 
-		tracker.set('device:/path', 'foreground', foreground);
+		tracker.set('device:/path', true, foreground);
 
-		assert.strictEqual(tracker.getReusable('device:/path', 'foreground'), foreground);
+		assert.strictEqual(tracker.getReusable('device:/path', true), foreground);
+		assert.strictEqual(tracker.getReusable('device:/path', false), foreground);
 	});
 
 	test('settled stale prefetch requests do not remove newer foreground requests', async () => {
@@ -33,12 +35,12 @@ suite('TurboFileDirectoryInflightTracker', () => {
 		});
 		const foreground = new Promise<string>(() => undefined);
 
-		tracker.set('device:/path', 'prefetch', prefetch);
-		tracker.set('device:/path', 'foreground', foreground);
+		tracker.set('device:/path', false, prefetch);
+		tracker.set('device:/path', true, foreground);
 		resolvePrefetch('old');
 		await prefetch;
 
-		assert.strictEqual(tracker.getReusable('device:/path', 'foreground'), foreground);
+		assert.strictEqual(tracker.getReusable('device:/path', true), foreground);
 	});
 
 	test('reports whether a promise is still the current request for a key', () => {
@@ -46,8 +48,8 @@ suite('TurboFileDirectoryInflightTracker', () => {
 		const stale = new Promise<string>(() => undefined);
 		const current = new Promise<string>(() => undefined);
 
-		tracker.set('device:/path', 'prefetch', stale);
-		tracker.set('device:/path', 'foreground', current);
+		tracker.set('device:/path', false, stale);
+		tracker.set('device:/path', true, current);
 
 		assert.strictEqual(tracker.isCurrent('device:/path', stale), false);
 		assert.strictEqual(tracker.isCurrent('device:/path', current), true);

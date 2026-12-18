@@ -75,35 +75,93 @@
 	overflow: hidden;
 }
 
+/* Argus light palette. Use the opaque result of the white layers over #f3f3f3
+ * so nested file lists and headers do not accumulate translucent fills. */
+body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench.vs,
 .turbofile-workbench.is-turbofile-light {
-	--tf-bg: #ffffff;
-	--tf-bg-secondary: #f7f7f7;
-	--tf-surface: #ffffff;
-	--tf-surface-muted: #f7f7f7;
-	--tf-text: #1a1a1a;
-	--tf-text-muted: #4b5563;
-	--tf-text-weak: #616161;
-	--tf-brand-blue: #0078d4;
-	--tf-brand-blue-dark: #1a1a1a;
-	--tf-accent-yellow: #e1ff25;
-	--tf-accent-pink: #ff64da;
-	--tf-success: #13795b;
-	--tf-danger: #b91c1c;
-	--tf-border: #e5e5e5;
+	--tf-bg: #f3f3f3;
+	--tf-bg-secondary: #ececef;
+	--tf-surface: #f9f9f9;
+	--tf-surface-muted: var(--tf-bg);
+	--tf-control: #fdfdfd;
+	--tf-flyout: #fafafc;
+	--tf-text: #1b1c22;
+	--tf-text-muted: #5b5f6d;
+	--tf-text-weak: #8e92a0;
+	--tf-brand-blue: #1d6978;
+	--tf-brand-blue-dark: var(--tf-text);
+	--tf-accent-yellow: #c27a00;
+	--tf-accent-pink: #d6336c;
+	--tf-success: #0b8273;
+	--tf-danger: #c42b1c;
+	--tf-border: rgb(0 0 0 / 7.5%);
+	--tf-border-strong: rgb(0 0 0 / 14%);
 	--tf-card-shadow: none;
 	--tf-card-shadow-hover: none;
-	--tf-brand-soft: #e5f3ff;
-	--tf-brand-soft-hover: #d7ebff;
-	--tf-windows-nav-bg: #f7f7f7;
-	--tf-windows-hover: #f0f0f0;
-	--tf-windows-selected: #e5f3ff;
-	--tf-windows-selected-border: #99d1ff;
-	--tf-windows-selected-neutral: #e5e5e5;
-	--tf-yellow-soft: rgba(225, 255, 37, 0.26);
-	--tf-pink-soft: rgba(255, 100, 218, 0.16);
+	--tf-brand-soft: color-mix(in srgb, var(--tf-brand-blue) 15%, transparent);
+	--tf-brand-soft-hover: color-mix(in srgb, var(--tf-brand-blue) 20%, transparent);
+	--tf-windows-nav-bg: var(--tf-bg);
+	--tf-windows-hover: rgb(0 0 0 / 4%);
+	--tf-windows-selected: var(--tf-brand-soft);
+	--tf-windows-selected-border: var(--tf-brand-blue);
+	--tf-windows-selected-neutral: rgb(0 0 0 / 6%);
+	--tf-yellow-soft: rgb(240 160 30 / 20%);
+	--tf-pink-soft: rgb(214 51 108 / 12%);
 	--turbofile-unified-background: var(--tf-bg);
-	--turbofile-file-surface-final: #ffffff;
+	--turbofile-file-surface-final: var(--tf-surface);
 	--tf-file-surface: var(--turbofile-file-surface-final);
+}
+
+/* The installed VS Code theme can supply its own colors. Limit overrides to
+ * TurboFile's main view so switching to another editor restores that theme. */
+body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench.vs {
+	--vscode-foreground: var(--tf-text);
+	--vscode-descriptionForeground: var(--tf-text-muted);
+	--vscode-disabledForeground: var(--tf-text-weak);
+	--vscode-icon-foreground: var(--tf-text-muted);
+	--vscode-focusBorder: var(--tf-brand-blue);
+	--vscode-errorForeground: var(--tf-danger);
+	--vscode-textLink-foreground: var(--tf-brand-blue);
+	--vscode-textLink-activeForeground: var(--tf-brand-blue);
+	--vscode-activityBar-background: var(--tf-bg);
+	--vscode-activityBar-foreground: var(--tf-brand-blue);
+	--vscode-activityBar-inactiveForeground: var(--tf-text-muted);
+	--vscode-titleBar-activeBackground: var(--tf-bg);
+	--vscode-titleBar-activeForeground: var(--tf-text);
+	--vscode-titleBar-inactiveForeground: var(--tf-text-muted);
+	--vscode-statusBar-background: var(--tf-bg);
+	--vscode-statusBar-foreground: var(--tf-text-muted);
+	--vscode-statusBar-border: var(--tf-border);
+	--vscode-panel-border: var(--tf-border);
+	--vscode-editor-background: var(--tf-surface);
+	--vscode-editor-foreground: var(--tf-text);
+	--vscode-editorWidget-background: var(--tf-flyout);
+	--vscode-editorWidget-border: var(--tf-border);
+	--vscode-button-background: var(--tf-brand-blue);
+	--vscode-button-foreground: #ffffff;
+	--vscode-button-hoverBackground: color-mix(in srgb, var(--tf-brand-blue) 90%, white);
+	--vscode-button-secondaryBackground: var(--tf-control);
+	--vscode-button-secondaryForeground: var(--tf-text);
+	--vscode-button-secondaryHoverBackground: var(--tf-windows-hover);
+	--vscode-dropdown-background: var(--tf-flyout);
+	--vscode-dropdown-foreground: var(--tf-text);
+	--vscode-dropdown-border: var(--tf-border-strong);
+	--vscode-input-background: var(--tf-control);
+	--vscode-input-border: var(--tf-border-strong);
+	--vscode-input-foreground: var(--tf-text);
+	--vscode-input-placeholderForeground: var(--tf-text-muted);
+	--vscode-list-activeSelectionBackground: var(--tf-brand-soft);
+	--vscode-list-activeSelectionForeground: var(--tf-text);
+	--vscode-list-hoverBackground: var(--tf-windows-hover);
+	--vscode-list-highlightForeground: var(--tf-brand-blue);
+	--vscode-toolbar-hoverBackground: var(--tf-windows-hover);
+	--vscode-toolbar-activeBackground: rgb(0 0 0 / 7%);
+	--vscode-menu-background: var(--tf-flyout);
+	--vscode-menu-foreground: var(--tf-text);
+	--vscode-menu-selectionBackground: var(--tf-windows-hover);
+	--vscode-menu-selectionForeground: var(--tf-text);
+	--vscode-menu-border: var(--tf-border);
+	--vscode-progressBar-background: var(--tf-brand-blue);
 }
 
 body.turbofile-theme-switching .monaco-workbench,
@@ -190,8 +248,8 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench.hc-black {
 }
 
 body.turbofile-shell.turbofile-main-editor-visible.turbofile-editor-theme-light .monaco-workbench {
-	--turbofile-editor-unified-background: #ffffff;
-	--turbofile-file-surface-final: #ffffff;
+	--turbofile-editor-unified-background: var(--tf-bg, #f3f3f3);
+	--turbofile-file-surface-final: var(--tf-surface, #f9f9f9);
 	--turbofile-editor-file-surface: var(--turbofile-file-surface-final);
 }
 
@@ -201,14 +259,14 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench:has(.turbof
 }
 
 body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench:has(.turbofile-workbench.is-turbofile-light) {
-	--turbofile-editor-unified-background: #ffffff;
-	--turbofile-file-surface-final: #ffffff;
+	--turbofile-editor-unified-background: var(--tf-bg, #f3f3f3);
+	--turbofile-file-surface-final: var(--tf-surface, #f9f9f9);
 	--turbofile-editor-file-surface: var(--turbofile-file-surface-final);
 }
 
 body.turbofile-shell.turbofile-main-editor-visible.turbofile-editor-theme-light .monaco-workbench .part.sidebar,
 body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench:has(.turbofile-workbench.is-turbofile-light) .part.sidebar {
-	background-color: #f7f7f7 !important;
+	background-color: var(--tf-bg, #f3f3f3) !important;
 }
 
 body.turbofile-shell.turbofile-main-editor-visible.turbofile-editor-theme-light .monaco-workbench .part.titlebar,
@@ -223,7 +281,7 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench:has(.turbof
 body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench:has(.turbofile-workbench.is-turbofile-light) .part.titlebar .titlebar-center,
 body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench:has(.turbofile-workbench.is-turbofile-light) .part.titlebar .titlebar-right,
 body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench:has(.turbofile-workbench.is-turbofile-light) .part.titlebar .window-controls-container {
-	background-color: #ffffff !important;
+	background-color: var(--tf-bg, #f3f3f3) !important;
 }
 
 body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.editor,
@@ -1332,7 +1390,6 @@ body.turbofile-shell .part.sidebar > .turbofile-page-nav {
 }
 
 .turbofile-pane-header {
-	height: 42px;
 	padding: 6px 8px;
 	display: grid;
 	grid-template-rows: 30px;
@@ -1642,10 +1699,6 @@ body.turbofile-shell .part.sidebar > .turbofile-page-nav {
 /* File actions keep the same meaning on both panes, independently of the path accent. */
 .turbofile-workbench .turbofile-browser-toolbar {
 	--turbofile-toolbar-copy-color: #6cb6ff;
-	--turbofile-toolbar-sort-color: #b39ddb;
-	--turbofile-toolbar-refresh-color: #58d695;
-	--turbofile-toolbar-search-color: #f1c35b;
-	--turbofile-toolbar-delete-color: #ff747c;
 	--turbofile-toolbar-path-copy-color: #e0e6ed;
 	--turbofile-toolbar-images-color: var(--turbofile-toolbar-layout-color);
 	--turbofile-toolbar-layout-color: #e4e8ef;
@@ -1655,22 +1708,9 @@ body.turbofile-shell .part.sidebar > .turbofile-page-nav {
 	color: var(--turbofile-toolbar-action-color, var(--turbofile-toolbar-layout-color));
 }
 
-.turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="sort"] {
-	--turbofile-toolbar-action-color: var(--turbofile-toolbar-sort-color);
-}
-
-.turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="refresh"] {
-	--turbofile-toolbar-action-color: var(--turbofile-toolbar-refresh-color);
-}
-
-.turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="search"] {
-	--turbofile-toolbar-action-color: var(--turbofile-toolbar-search-color);
-}
-
-.turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="delete"] {
-	--turbofile-toolbar-action-color: var(--turbofile-toolbar-delete-color);
-}
-
+.turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="sort"],
+.turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="refresh"],
+.turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="search"],
 .turbofile-browser-toolbar .turbofile-toolbar-button[data-turbofile-action="copy-path"] {
 	--turbofile-toolbar-action-color: var(--turbofile-toolbar-path-copy-color);
 }
@@ -2969,11 +3009,11 @@ body.hc-black .turbofile-live-transfer-panel {
 }
 
 .is-turbofile-light .turbofile-transfer-progress-panel {
-	--turbofile-progress-accent: #0078d4;
-	--turbofile-progress-fill: rgba(0, 120, 212, 0.08);
-	--turbofile-progress-label: #697386;
-	--turbofile-progress-grid: #d1d5db;
-	--turbofile-progress-track: #dedfe2;
+	--turbofile-progress-accent: var(--tf-brand-blue);
+	--turbofile-progress-fill: color-mix(in srgb, var(--tf-brand-blue) 8%, transparent);
+	--turbofile-progress-label: var(--tf-text-muted);
+	--turbofile-progress-grid: var(--tf-border-strong);
+	--turbofile-progress-track: var(--tf-border);
 	box-shadow: none;
 }
 
@@ -3944,6 +3984,14 @@ body.hc-black .turbofile-live-transfer-panel {
 	user-select: text;
 }
 
+.turbofile-workbench:has(> .turbofile-image-preview-overlay) {
+	min-width: 0;
+}
+
+.turbofile-workbench:has(> .turbofile-image-preview-overlay) .turbofile-taskbar {
+	display: none;
+}
+
 .turbofile-image-preview-overlay {
 	position: absolute;
 	inset: 0;
@@ -3970,7 +4018,7 @@ body.hc-black .turbofile-live-transfer-panel {
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	padding: 42px 25vw 118px;
+	padding: 0;
 }
 
 .turbofile-image-preview-image {
@@ -4081,6 +4129,192 @@ body.hc-black .turbofile-live-transfer-panel {
 	border-radius: inherit;
 	color: #ffffff;
 	background: rgba(0, 0, 0, 0.34);
+}
+
+/* Quick Look lives in the top layer, outside the virtualized file list. */
+dialog.turbofile-quick-look {
+	width: min(1100px, 90vw);
+	height: min(850px, 88vh);
+	max-width: none;
+	max-height: none;
+	margin: auto;
+	box-sizing: border-box;
+	padding: 0;
+	overflow: hidden;
+	border: 1px solid var(--vscode-panel-border);
+	border-radius: 10px;
+	background: var(--vscode-editor-background);
+	color: var(--vscode-foreground);
+	box-shadow: 0 16px 56px #0005;
+	font: 14px "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+
+.turbofile-quick-look[open] {
+	display: grid;
+	grid-template-rows: 48px minmax(0, 1fr) 40px;
+}
+
+.turbofile-quick-look::backdrop {
+	background: #0006;
+}
+
+.turbofile-quick-look :is(header, footer, .tf-look-tools, .tf-look-pages) {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.turbofile-quick-look :is(header, footer) {
+	padding: 0 14px;
+	min-width: 0;
+	background: var(--vscode-sideBar-background);
+	white-space: nowrap;
+}
+
+.turbofile-quick-look header strong,
+.turbofile-quick-look :is(header, footer) > span {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.turbofile-quick-look :is(header, footer) > span {
+	font-size: 12px;
+	color: var(--vscode-descriptionForeground);
+}
+
+.turbofile-quick-look :is(.tf-look-tools, .tf-look-pages) {
+	margin-left: auto;
+	flex-shrink: 0;
+	font-size: 13px;
+}
+
+.turbofile-quick-look button,
+.turbofile-quick-look select {
+	font: inherit;
+	color: inherit;
+	background: transparent;
+	border: 0;
+	border-radius: 5px;
+	min-width: 28px;
+	height: 28px;
+	max-width: 180px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+}
+
+.turbofile-quick-look button:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.turbofile-quick-look button:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+
+.turbofile-quick-look select {
+	background: var(--vscode-dropdown-background);
+	color: var(--vscode-dropdown-foreground);
+}
+
+.turbofile-quick-look .tf-look-stage {
+	min-width: 0;
+	min-height: 0;
+	overflow: auto;
+	overscroll-behavior: contain;
+	outline: none !important;
+	user-select: text;
+	display: flex;
+	align-items: safe center;
+	justify-content: safe center;
+	background: var(--vscode-editor-background);
+}
+
+.turbofile-quick-look .tf-look-stage > :is(img, video) {
+	flex: none;
+	object-fit: contain;
+	width: calc(100% * var(--look-zoom));
+	height: calc(100% * var(--look-zoom));
+}
+
+.turbofile-quick-look .tf-look-stage.is-zoomed > img {
+	cursor: grab;
+}
+
+.turbofile-quick-look .tf-look-stage.is-zoomed > img:active {
+	cursor: grabbing;
+}
+
+.turbofile-quick-look .tf-look-stage > audio {
+	width: min(85%, 600px);
+}
+
+.turbofile-quick-look .tf-look-stage > :is(pre, .tf-look-paper, table) {
+	box-sizing: border-box;
+	flex: none;
+	align-self: flex-start;
+	margin: 0 auto;
+	font-size: calc(15px * var(--look-zoom));
+	line-height: 1.65;
+}
+
+.turbofile-quick-look .tf-look-stage > :is(pre, .tf-look-paper) {
+	width: 100%;
+	padding: 20px 24px;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+}
+
+.turbofile-quick-look .tf-look-paper {
+	max-width: 800px;
+	padding: 36px !important;
+}
+
+.turbofile-quick-look .tf-look-paper.markdown-rendered {
+	white-space: normal;
+}
+
+.turbofile-quick-look .tf-look-stage table {
+	border-collapse: collapse;
+	min-width: 100%;
+}
+
+.turbofile-quick-look .tf-look-stage td {
+	min-width: 5em;
+	border: 1px solid var(--vscode-panel-border);
+	padding: 4px 10px;
+	white-space: pre;
+}
+
+.turbofile-quick-look .tf-look-stage thead,
+.turbofile-quick-look .tf-look-stage td:first-child {
+	position: sticky;
+	background: var(--vscode-sideBar-background);
+	text-align: center;
+}
+
+.turbofile-quick-look .tf-look-stage thead {
+	top: 0;
+	z-index: 1;
+}
+
+.turbofile-quick-look .tf-look-stage td:first-child {
+	left: 0;
+	min-width: 2em;
+}
+
+.turbofile-quick-look :is(.tf-look-info, .tf-look-message) {
+	display: grid;
+	gap: 14px;
+	max-width: 80%;
+	text-align: center;
+	overflow-wrap: anywhere;
+	color: var(--vscode-descriptionForeground);
+}
+
+.turbofile-quick-look .tf-look-info .codicon {
+	font-size: 60px;
 }
 
 .turbofile-image-grid-overlay {
@@ -4884,27 +5118,6 @@ body.turbofile-shell .turbofile-theme-toggle {
 	overflow-y: auto;
 }
 
-.turbofile-release-notes-panel {
-	box-sizing: border-box;
-	width: min(760px, 100%);
-	min-width: 0;
-	max-height: 100%;
-	grid-template-rows: auto minmax(0, 1fr) auto;
-	padding: 18px clamp(12px, 3vw, 24px);
-}
-
-.turbofile-release-notes-panel > .turbofile-dialog-detail {
-	min-height: 0;
-	margin-top: 0;
-	padding: 12px 16px;
-	color: var(--vscode-foreground);
-	line-height: 1.6;
-	overflow-wrap: anywhere;
-	scrollbar-width: thin;
-	scrollbar-color: color-mix(in srgb, var(--vscode-foreground) 35%, transparent) transparent;
-	scrollbar-gutter: stable both-edges;
-}
-
 .turbofile-about-overlay {
 	position: fixed;
 	inset: 0;
@@ -5055,7 +5268,31 @@ body.turbofile-shell .turbofile-theme-toggle {
 
 .vs .turbofile-workbench,
 .vs .turbofile-workbench * {
-	scrollbar-color: #c8c8c8 #ffffff;
+	scrollbar-color: rgb(0 0 0 / 22%) transparent;
+}
+
+/* These two menus are mounted outside the file pane. */
+.monaco-workbench.vs .context-view.monaco-menu-container:has(.turbofile-windows-location-action, .turbofile-sort-action) {
+	background: var(--tf-flyout, #fafafc);
+	border-color: var(--tf-border-strong, rgb(0 0 0 / 14%));
+	box-shadow: 0 14px 32px rgb(0 0 0 / 12%);
+
+	& .monaco-action-bar.vertical :is(.action-menu-item, .action-label) {
+		color: var(--tf-text, #1b1c22) !important;
+	}
+
+	& .monaco-action-bar.vertical .action-item.focused > :is(.action-menu-item, .action-label),
+	& .monaco-action-bar.vertical :is(.action-menu-item, .action-label):hover {
+		background: var(--tf-windows-hover, rgb(0 0 0 / 4%)) !important;
+	}
+
+	& .monaco-action-bar.vertical .action-label.separator {
+		border-bottom-color: var(--tf-border, rgb(0 0 0 / 7.5%));
+	}
+
+	& .monaco-action-bar.vertical .menu-item-check {
+		color: var(--tf-brand-blue, #1d6978) !important;
+	}
 }
 
 .vs .turbofile-workbench,
@@ -5066,6 +5303,12 @@ body.turbofile-shell .turbofile-theme-toggle {
 .vs .turbofile-workbench .turbofile-image-page-body {
 	background: var(--tf-bg);
 	color: var(--tf-text);
+}
+
+.vs .turbofile-dialog-panel,
+.vs .turbofile-task-log-panel,
+.vs .turbofile-sync-panel {
+	--tf-surface: var(--tf-flyout);
 }
 
 .vs .turbofile-page-nav,
@@ -5098,6 +5341,10 @@ body.turbofile-shell .turbofile-theme-toggle {
 .vs .turbofile-route-nav-item.is-active {
 	color: var(--vscode-activityBar-foreground, var(--vscode-foreground));
 	background: var(--tf-windows-selected-neutral, var(--tf-bg-secondary));
+}
+
+.vs .turbofile-page-nav-item.is-active .codicon {
+	color: #111111;
 }
 
 .vs .turbofile-page-nav-item.is-active::before {
@@ -5205,7 +5452,7 @@ body.turbofile-shell .turbofile-theme-toggle {
 	border: 1px solid var(--tf-border);
 	border-radius: var(--tf-control-radius);
 	color: var(--tf-brand-blue-dark);
-	background: var(--tf-surface);
+	background: var(--tf-control);
 	box-shadow: none;
 }
 
@@ -5233,8 +5480,8 @@ body.turbofile-shell .turbofile-theme-toggle {
 .vs .turbofile-page-button.is-primary:hover,
 .vs .turbofile-dialog-button-primary:hover,
 .vs .turbofile-sidebar-text-button.is-primary:hover {
-	border-color: var(--tf-brand-blue-dark);
-	background: var(--tf-brand-blue-dark);
+	border-color: var(--vscode-button-hoverBackground);
+	background: var(--vscode-button-hoverBackground);
 }
 
 .vs .turbofile-dialog-button-primary.is-danger,
@@ -5273,7 +5520,7 @@ body.turbofile-shell .turbofile-theme-toggle {
 
 /* Use darker semantic colors on white surfaces; retain the existing font metrics and dark palette. */
 .turbofile-workbench.is-turbofile-light .turbofile-text-primary {
-	color: #1d4ed8;
+	color: var(--tf-brand-blue);
 }
 
 .turbofile-workbench.is-turbofile-light .turbofile-text-success {
@@ -5281,11 +5528,11 @@ body.turbofile-shell .turbofile-theme-toggle {
 }
 
 .turbofile-workbench.is-turbofile-light .turbofile-toolbar-button .turbofile-text-warning {
-	color: #8a5a00;
+	color: var(--tf-accent-yellow);
 }
 
 .turbofile-workbench.is-turbofile-light .turbofile-text-info {
-	color: #0e7490;
+	color: var(--tf-brand-blue);
 }
 
 .turbofile-workbench.is-turbofile-light .turbofile-text-danger,
@@ -5303,20 +5550,11 @@ body.turbofile-shell .turbofile-theme-toggle {
 	color: var(--tf-text-muted);
 }
 
-.turbofile-workbench.is-turbofile-light .turbofile-pathbar-primary,
-.turbofile-workbench.is-turbofile-light .turbofile-pathbar-success {
-	--turbofile-path-color: #3b8eea;
-}
-
 .turbofile-workbench.is-turbofile-light .turbofile-browser-toolbar {
 	--turbofile-toolbar-copy-color: #24578a;
-	--turbofile-toolbar-sort-color: #b39ddb;
-	--turbofile-toolbar-refresh-color: #176239;
-	--turbofile-toolbar-search-color: #815400;
-	--turbofile-toolbar-delete-color: #ad2233;
-	--turbofile-toolbar-path-copy-color: #374655;
+	--turbofile-toolbar-path-copy-color: var(--tf-text-muted);
 	--turbofile-toolbar-images-color: var(--turbofile-toolbar-layout-color);
-	--turbofile-toolbar-layout-color: #333e4b;
+	--turbofile-toolbar-layout-color: var(--tf-text-muted);
 }
 
 .vs .turbofile-browser-toolbar,
@@ -5338,10 +5576,10 @@ body.turbofile-shell .turbofile-theme-toggle {
 .vs .turbofile-sidebar-field select,
 .vs .turbofile-device-select-button,
 .vs .turbofile-pathbar-input {
-	border: 1px solid var(--tf-border);
+	border: 1px solid var(--tf-border-strong);
 	border-radius: var(--tf-control-radius);
 	color: var(--tf-text);
-	background: var(--tf-surface);
+	background: var(--tf-control);
 }
 
 .vs .turbofile-editor-setting-select:focus,
@@ -5391,7 +5629,15 @@ body.turbofile-shell .turbofile-theme-toggle {
 	background: var(--tf-windows-hover, var(--tf-bg-secondary));
 }
 
-.vs .turbofile-file-row.is-selected,
+.vs .turbofile-file-row.is-selected {
+	background: #04395e;
+	color: #ffffff;
+
+	& .turbofile-file-meta {
+		color: #b1bcc5;
+	}
+}
+
 .vs .turbofile-sync-row.is-reversed {
 	color: var(--tf-brand-blue-dark);
 	background: var(--tf-windows-selected, var(--tf-brand-soft));
@@ -5402,7 +5648,7 @@ body.turbofile-shell .turbofile-theme-toggle {
 .vs .turbofile-device-select-option.is-selected:focus,
 .vs .turbofile-device-select-option.is-selected:focus-visible {
 	color: var(--tf-text);
-	background: transparent;
+	background: var(--tf-windows-selected);
 	outline: none;
 	box-shadow: none;
 	border-color: transparent;
@@ -5510,21 +5756,21 @@ body.turbofile-shell .turbofile-theme-toggle {
 .vs .turbofile-dialog-overlay,
 .vs .turbofile-task-log-overlay,
 .vs .turbofile-sync-overlay {
-	background: rgba(255, 255, 255, 0.82);
+	background: rgb(0 0 0 / 28%);
 	backdrop-filter: blur(14px);
 }
 
 .vs .turbofile-image-preview-image,
 .vs .turbofile-image-grid-preview-image {
 	border-radius: var(--tf-card-radius);
-	box-shadow: 0 18px 44px rgba(17, 31, 104, 0.18);
+	box-shadow: 0 18px 44px rgb(0 0 0 / 14%);
 }
 
 .vs .turbofile-image-preview-caption,
 .vs .turbofile-image-grid-caption {
-	border: 1px solid rgba(229, 231, 235, 0.86);
+	border: 1px solid var(--tf-border);
 	color: var(--tf-text);
-	background: rgba(255, 255, 255, 0.9);
+	background: var(--tf-flyout);
 	box-shadow: var(--tf-card-shadow);
 }
 
@@ -5552,25 +5798,25 @@ body.turbofile-shell .turbofile-theme-toggle {
 /* Ultralytics-style image explorer and preview. Scoped to image surfaces only. */
 .vs .turbofile-workbench,
 .turbofile-workbench.is-turbofile-light {
-	--tf-image-bg: #f1f1f1;
-	--tf-image-surface: #ffffff;
-	--tf-image-surface-muted: #f7f7f7;
-	--tf-image-border: #e5e5e5;
-	--tf-image-text: #1a1a1a;
-	--tf-image-muted: #4b5563;
-	--tf-image-subtle: #616161;
-	--tf-image-brand: #0078d4;
-	--tf-image-hover-bg: #f0f0f0;
-	--tf-image-selected-bg: #e5f3ff;
-	--tf-image-selected-ring: #99d1ff;
+	--tf-image-bg: var(--tf-bg);
+	--tf-image-surface: var(--tf-surface);
+	--tf-image-surface-muted: var(--tf-bg-secondary);
+	--tf-image-border: var(--tf-border);
+	--tf-image-text: var(--tf-text);
+	--tf-image-muted: var(--tf-text-muted);
+	--tf-image-subtle: var(--tf-text-weak);
+	--tf-image-brand: var(--tf-brand-blue);
+	--tf-image-hover-bg: var(--tf-windows-hover);
+	--tf-image-selected-bg: var(--tf-brand-soft);
+	--tf-image-selected-ring: var(--tf-brand-blue);
 	--tf-image-hover-shadow: none;
 	--tf-image-card-shadow: none;
-	--tf-image-overlay: rgba(255, 255, 255, 0.86);
-	--tf-image-control-bg: rgba(255, 255, 255, 0.96);
-	--tf-image-control-hover: #f0f0f0;
-	--tf-image-control-text: #1a1a1a;
+	--tf-image-overlay: rgb(0 0 0 / 28%);
+	--tf-image-control-bg: var(--tf-control);
+	--tf-image-control-hover: var(--tf-windows-hover);
+	--tf-image-control-text: var(--tf-text);
 	--tf-image-control-shadow: none;
-	--tf-image-frame-bg: #f7f7f7;
+	--tf-image-frame-bg: var(--tf-bg-secondary);
 	--tf-image-info-bg: linear-gradient(180deg, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.62));
 	--tf-image-info-text: #ffffff;
 }
@@ -6006,14 +6252,6 @@ body.turbofile-shell .turbofile-theme-toggle {
 	transform: translateY(-1px);
 }
 
-.vs .turbofile-workbench .turbofile-image-preview-stage,
-.vs-dark .turbofile-workbench .turbofile-image-preview-stage,
-.hc-black .turbofile-workbench .turbofile-image-preview-stage,
-.turbofile-workbench.is-turbofile-light .turbofile-image-preview-stage,
-.turbofile-workbench.is-turbofile-dark .turbofile-image-preview-stage {
-	padding: 84px 132px 86px;
-}
-
 .vs .turbofile-workbench .turbofile-image-preview-image,
 .vs-dark .turbofile-workbench .turbofile-image-preview-image,
 .hc-black .turbofile-workbench .turbofile-image-preview-image,
@@ -6128,14 +6366,6 @@ body.turbofile-shell .turbofile-theme-toggle {
 }
 
 @media (max-width: 900px) {
-	.vs .turbofile-workbench .turbofile-image-preview-stage,
-	.vs-dark .turbofile-workbench .turbofile-image-preview-stage,
-	.hc-black .turbofile-workbench .turbofile-image-preview-stage,
-	.turbofile-workbench.is-turbofile-light .turbofile-image-preview-stage,
-	.turbofile-workbench.is-turbofile-dark .turbofile-image-preview-stage {
-		padding: 78px 18px 94px;
-	}
-
 	.vs .turbofile-workbench .turbofile-image-preview-side,
 	.vs-dark .turbofile-workbench .turbofile-image-preview-side,
 	.hc-black .turbofile-workbench .turbofile-image-preview-side,
@@ -6160,12 +6390,12 @@ body.turbofile-shell .turbofile-theme-toggle {
 /* Platform-accurate single image preview layer. */
 .vs .turbofile-workbench,
 .turbofile-workbench.is-turbofile-light {
-	--tf-preview-backdrop-bg: #f1f1f1;
-	--tf-preview-control-bg: rgba(255, 255, 255, 0.9);
-	--tf-preview-control-hover: rgba(243, 244, 246, 0.95);
-	--tf-preview-control-text: #111111;
-	--tf-preview-muted-text: #6b7280;
-	--tf-preview-border-ring: rgba(229, 231, 235, 0.5);
+	--tf-preview-backdrop-bg: var(--tf-bg);
+	--tf-preview-control-bg: rgb(250 250 252 / 90%);
+	--tf-preview-control-hover: var(--tf-bg-secondary);
+	--tf-preview-control-text: var(--tf-text);
+	--tf-preview-muted-text: var(--tf-text-muted);
+	--tf-preview-border-ring: var(--tf-border);
 	--tf-preview-elevated-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.10), 0 4px 6px -4px rgba(0, 0, 0, 0.10);
 }
 
@@ -6183,11 +6413,11 @@ body.turbofile-shell .turbofile-theme-toggle {
 
 .vs .turbofile-workbench,
 .turbofile-workbench.is-turbofile-light {
-	--tf-preview-side-fill: rgba(255, 255, 255, 0.94);
+	--tf-preview-side-fill: rgb(250 250 252 / 90%);
 	--tf-preview-side-hover: #ffffff;
-	--tf-preview-side-image-bg: #f3f4f6;
-	--tf-preview-side-icon-bg: rgba(17, 24, 39, 0.68);
-	--tf-preview-side-icon-hover: rgba(17, 24, 39, 0.82);
+	--tf-preview-side-image-bg: var(--tf-bg-secondary);
+	--tf-preview-side-icon-bg: rgba(27, 28, 34, 0.68);
+	--tf-preview-side-icon-hover: rgba(27, 28, 34, 0.82);
 }
 
 .vs-dark .turbofile-workbench,
@@ -6228,7 +6458,6 @@ body.turbofile-shell .turbofile-theme-toggle {
 .turbofile-workbench.is-turbofile-light .turbofile-image-preview-stage,
 .turbofile-workbench.is-turbofile-dark .turbofile-image-preview-stage {
 	z-index: 20;
-	padding: 12px 8px;
 	overflow: hidden;
 	pointer-events: none;
 	touch-action: none;
@@ -6317,8 +6546,19 @@ body.turbofile-shell .turbofile-theme-toggle {
 }
 
 .turbofile-image-preview-action.is-active {
-	color: #042aff;
-	background: rgba(225, 255, 37, 0.92);
+	color: #d6ebff;
+	background: #30455c;
+	box-shadow: inset 0 0 0 1px rgb(153 201 255 / 36%), 0 3px 10px rgb(6 20 39 / 22%);
+}
+
+.turbofile-workbench.is-turbofile-light .turbofile-image-preview-action.is-active {
+	color: #28537f;
+	background: #deedfb;
+	box-shadow: inset 0 0 0 1px rgb(62 118 172 / 30%), 0 3px 10px rgb(44 85 124 / 14%);
+}
+
+.turbofile-image-preview-action.is-active .codicon {
+	color: inherit;
 }
 
 .turbofile-image-preview-action:disabled,
@@ -6418,20 +6658,85 @@ body.turbofile-shell .turbofile-theme-toggle {
 
 .turbofile-image-preview-pixel-tooltip {
 	position: absolute;
+	top: 0;
+	left: 0;
 	z-index: 36;
 	display: none;
-	padding: 4px 6px;
-	border: 1px solid rgba(0, 0, 0, 0.18);
-	background: rgba(255, 255, 255, 0.96);
-	color: #111111;
-	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
-	font: 11px/1.35 Consolas, "Courier New", monospace;
-	white-space: pre;
+	width: min(212px, 100%);
+	box-sizing: border-box;
+	padding-bottom: 8px;
+	background: rgba(24, 24, 24, 0.94);
+	color: #fff;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+	font: 14px/21px Consolas, "Courier New", monospace;
+	text-align: center;
+	white-space: nowrap;
 	pointer-events: none;
 }
 
 .turbofile-image-preview-pixel-tooltip.is-visible {
 	display: block;
+}
+
+.turbofile-image-preview-pixel-grid {
+	position: relative;
+	border: 1px solid #fff;
+	margin-bottom: 5px;
+	background: repeating-conic-gradient(#383838 0 25%, #4b4b4b 0 50%) 0 0 / 28px 28px;
+}
+
+.turbofile-image-preview-pixel-grid canvas {
+	display: block;
+	width: 100%;
+	height: auto;
+	image-rendering: pixelated;
+}
+
+/* Keep grid lines and crosshairs off the sampled canvas and the center color. */
+.turbofile-image-preview-pixel-grid::before,
+.turbofile-image-preview-pixel-grid::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+}
+
+.turbofile-image-preview-pixel-grid::before {
+	--cell: calc(100% / 15);
+	--row: calc(100% / 9);
+	--guide: linear-gradient(rgba(103, 207, 248, 0.48) 0 100%);
+	background:
+		linear-gradient(to right, rgba(0, 0, 0, 0.16) 1px, transparent 1px) 0 0 / var(--cell) 100%,
+		linear-gradient(to bottom, rgba(0, 0, 0, 0.16) 1px, transparent 1px) 0 0 / 100% var(--row),
+		var(--guide) left center / calc(7 * var(--cell)) var(--row) no-repeat,
+		var(--guide) right center / calc(7 * var(--cell)) var(--row) no-repeat,
+		var(--guide) center top / var(--cell) calc(4 * var(--row)) no-repeat,
+		var(--guide) center bottom / var(--cell) calc(4 * var(--row)) no-repeat;
+}
+
+.turbofile-image-preview-pixel-grid::after {
+	margin: auto;
+	width: calc(100% / 15);
+	height: calc(100% / 9);
+	box-shadow: 0 0 0 1px #fff, 0 0 0 2px rgba(0, 0, 0, 0.65);
+}
+
+.turbofile-image-preview-pixel-coords,
+.turbofile-image-preview-pixel-color {
+	height: 21px;
+}
+
+.turbofile-image-preview-pixel-color {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	font-weight: 600;
+}
+
+.turbofile-image-preview-pixel-swatch {
+	width: 16px;
+	height: 16px;
+	border: 1px solid #fff;
 }
 
 .turbofile-image-preview-histogram {
@@ -6576,14 +6881,6 @@ body.turbofile-shell .turbofile-theme-toggle {
 }
 
 @media (max-width: 900px) {
-	.vs .turbofile-workbench .turbofile-image-preview-stage,
-	.vs-dark .turbofile-workbench .turbofile-image-preview-stage,
-	.hc-black .turbofile-workbench .turbofile-image-preview-stage,
-	.turbofile-workbench.is-turbofile-light .turbofile-image-preview-stage,
-	.turbofile-workbench.is-turbofile-dark .turbofile-image-preview-stage {
-		padding: 12px 8px 108px;
-	}
-
 	.vs .turbofile-workbench .turbofile-image-preview-side,
 	.vs-dark .turbofile-workbench .turbofile-image-preview-side,
 	.hc-black .turbofile-workbench .turbofile-image-preview-side,
@@ -6594,6 +6891,46 @@ body.turbofile-shell .turbofile-theme-toggle {
 		height: 76px;
 	}
 }
+
+.turbofile-pane-preview {
+	position: relative;
+	container-type: inline-size;
+}
+
+.turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-toolbar {
+	max-width: calc(100% - 32px);
+	flex-wrap: wrap;
+}
+
+.turbofile-workbench .turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-caption {
+	box-sizing: border-box;
+	max-width: calc(100% - 80px);
+	flex-wrap: nowrap;
+	min-width: 0;
+}
+
+.turbofile-workbench .turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-side {
+	bottom: 14px;
+	width: 34px;
+	height: 34px;
+	border-radius: 50%;
+	padding: 0;
+}
+
+.turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-side:disabled {
+	display: none;
+}
+
+@container (max-width: 460px) {
+	.turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-info-dimensions {
+		display: none;
+	}
+
+	.turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-toolbar {
+		gap: 4px;
+	}
+}
+
 .turbofile-recycle-bin-button .turbofile-recycle-bin-icon {
 	display: block;
 	width: 20px;

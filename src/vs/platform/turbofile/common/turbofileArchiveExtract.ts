@@ -3,6 +3,45 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+export function getTurboFileArchivePath(path: string, target?: string): string {
+	return target ?? `${path}.zip`;
+}
+
+/** Build a fresh ZIP beside the destination. Updating an existing ZIP in place would
+ * retain deleted entries and leave the previous archive exposed to cancellation. */
+export function buildTurboFileRemoteZipCommand(directory: string, name: string, archive: string, temporary: string): string {
+	const python = [
+		'import os, stat, sys, zipfile',
+		'def add(path):',
+		'    mode = os.lstat(path).st_mode',
+		'    if stat.S_ISLNK(mode):',
+		'        info = zipfile.ZipInfo(path)',
+		'        info.external_attr = mode << 16',
+		'        z.writestr(info, os.fsencode(os.readlink(path)))',
+		'    elif stat.S_ISDIR(mode):',
+		'        z.write(path)',
+		'        with os.scandir(path) as entries:',
+		'            for entry in entries: add(entry.path)',
+		'    elif stat.S_ISREG(mode):',
+		'        z.write(path)',
+		'    else:',
+		'        raise ValueError(path)',
+		'with zipfile.ZipFile(sys.argv[1], "x", zipfile.ZIP_DEFLATED) as z:',
+		'    add(sys.argv[2])'
+	].join('\n');
+	return [
+		`out=${quotePosixShellArg(archive)}; tmp=${quotePosixShellArg(temporary)}; src=${quotePosixShellArg(name)};`,
+		'case "$out" in /*) ;; *) out="$PWD/$out"; tmp="$PWD/$tmp";; esac;',
+		'mkdir -p "${out%/*}/" && [ ! -d "$out" ] || exit 1;',
+		'trap \'rm -f "$tmp"\' 0;',
+		`cd ${quotePosixShellArg(directory.startsWith('-') ? './' + directory : directory)} || exit 1;`,
+		'if command -v bsdtar >/dev/null 2>&1; then bsdtar --format zip --options hdrcharset=UTF-8 -cf "$tmp" -- "./$src";',
+		`elif command -v python3 >/dev/null 2>&1; then python3 -I -c ${quotePosixShellArg(python)} "$tmp" "$src";`,
+		'elif command -v zip >/dev/null 2>&1; then zip -q -r -y -MM -nw "$tmp" "./$src";',
+		'else echo "ZIP command not found" >&2; exit 127; fi && mv -f "$tmp" "$out"'
+	].join(' ');
+}
+
 export function isTurboFileTarFamilyArchivePath(path: string): boolean {
 	const lower = path.toLowerCase();
 	return ['.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz', '.tar.zst', '.tzst'].some(extension => lower.endsWith(extension));

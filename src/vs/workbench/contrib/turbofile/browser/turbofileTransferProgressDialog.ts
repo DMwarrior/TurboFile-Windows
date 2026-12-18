@@ -142,16 +142,31 @@ export class TurboFileTransferProgressDialog extends Disposable {
 				event.stopPropagation();
 			}));
 		}
+		const targetWindow = getWindow(graph);
+		let resizeFrame: number | undefined;
 		const observer = new ResizeObserver(entries => {
 			const size = entries[0]?.contentRect;
 			if (size) {
 				this.width = size.width;
 				this.height = size.height;
-				this.draw();
+				// Paint the first measured frame immediately. Coalesce later resizes outside layout.
+				if (!this.drawn) {
+					this.draw();
+					return;
+				}
+				resizeFrame ??= targetWindow.requestAnimationFrame(() => {
+					resizeFrame = undefined;
+					this.draw();
+				});
 			}
 		});
 		observer.observe(graph);
-		this._register({ dispose: () => observer.disconnect() });
+		this._register({ dispose: () => {
+			observer.disconnect();
+			if (resizeFrame !== undefined) {
+				targetWindow.cancelAnimationFrame(resizeFrame);
+			}
+		} });
 	}
 
 	focus(): void {

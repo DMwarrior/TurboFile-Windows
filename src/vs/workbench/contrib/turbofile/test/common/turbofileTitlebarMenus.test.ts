@@ -98,12 +98,14 @@ suite('TurboFileTitlebarMenus', () => {
 			'turbofile.view.fileListFontSize',
 			'turbofile.view.fileListFontFamily',
 			'turbofile.view.theme',
+			'turbofile.view.shortcuts',
 			'turbofile.view.refresh'
 		]) {
 			assert.ok(view.includes(id), `missing view action ${id}`);
 		}
 
-		assert.ok(editor.includes('this.shouldShowHiddenFiles() || !isHiddenFileName(entry.name)'));
+		assert.ok(editor.includes('const showHidden = this.shouldShowHiddenFiles();'));
+		assert.ok(editor.includes('showHidden || !isHiddenFileName(entry.name)'));
 		assert.ok(editor.includes('if (this.shouldShowFileSize())'));
 		assert.ok(editor.includes('if (this.shouldShowFileModified())'));
 		assert.ok(editor.includes('if (this.shouldShowFileType())'));

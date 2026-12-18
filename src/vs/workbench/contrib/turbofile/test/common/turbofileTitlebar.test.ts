@@ -84,7 +84,7 @@ suite('TurboFileTitlebar', () => {
 		assert.ok(editor.includes('const PANE_DIRECTORY_PREFETCH_CONCURRENCY = 3;'));
 	});
 
-	test('reserves the native statusbar for transfers while full device and log pages can fill the window', () => {
+	test('reserves the native statusbar for transfers and pane previews but releases it for full-page grids, previews, devices and logs', () => {
 		const css = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/media/turbofile.css'), 'utf8');
 		const contribution = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofile.contribution.ts'), 'utf8');
 		const editor = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts'), 'utf8');
@@ -98,7 +98,7 @@ suite('TurboFileTitlebar', () => {
 			patchesIntegratedTerminalPadding: css.includes('.part.panel.bottom .pane-body.integrated-terminal'),
 			hidesNativeStatusbar: activateShell.includes('setPartHidden(true, Parts.STATUSBAR_PART)'),
 			checksVisibleEditorGroups: activateShell.includes('this.editorService.visibleEditorPanes') && activateShell.includes('editor.needsNativeStatusBar'),
-			releasesOnlyDeviceAndLogPages: editor.includes("return this.activePage !== 'devices' && this.activePage !== 'tasks';"),
+			releasesFullPageStatusBar: editor.includes("return this.activePage !== 'devices' && this.activePage !== 'tasks' && this.activePage !== 'images' && (!preview || preview.previewInPane);"),
 			usesMemoryOnlyStatusbarOverride: activateShell.includes("this.configurationService.updateValue('workbench.statusBar.visible', visible, ConfigurationTarget.MEMORY)")
 		}, {
 			hasNativeTaskbarHeight: true,
@@ -107,7 +107,7 @@ suite('TurboFileTitlebar', () => {
 			patchesIntegratedTerminalPadding: false,
 			hidesNativeStatusbar: false,
 			checksVisibleEditorGroups: true,
-			releasesOnlyDeviceAndLogPages: true,
+			releasesFullPageStatusBar: true,
 			usesMemoryOnlyStatusbarOverride: true
 		});
 	});

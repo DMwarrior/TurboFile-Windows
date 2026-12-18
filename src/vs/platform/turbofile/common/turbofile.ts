@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { createDecorator } from '../../instantiation/common/instantiation.js';
+import type { VSBuffer } from '../../../base/common/buffer.js';
 import { Event } from '../../../base/common/event.js';
 import { ITurboFileDeviceMonitorSnapshot } from './turbofileDeviceMonitor.js';
 import { ITurboFileSavedSshDiscovery } from './turbofileDeviceImport.js';
@@ -15,6 +16,10 @@ export interface ITurboFileSshService {
 	onDynamicSshTerminalData(sessionId: string): Event<string>;
 	onDynamicSshTerminalExit(sessionId: string): Event<number | undefined>;
 	onDynamicTransferProgress(progressId: string): Event<ITurboFileTransferProgressEvent>;
+	/** Unsubscribing stops the scan and closes its dedicated SSH connection. */
+	onDynamicDeviceSearch(request: ITurboFileDeviceSearchRequest): Event<ITurboFileDeviceSearchUpdate>;
+	onDynamicQuickLook(request: ITurboFileQuickLookRequest): Event<TurboFileQuickLookPacket>;
+	turnQuickLookPage(id: string, page: number): Promise<void>;
 	getDeviceMonitorSnapshot(endpoint: ITurboFileTransferEndpoint): Promise<ITurboFileDeviceMonitorSnapshot>;
 	testConnection(options: ITurboFileSshConnectionOptions): Promise<ITurboFileSshConnectionResult>;
 	detectCapabilities(options: ITurboFileSshConnectionOptions): Promise<ITurboFileRemoteCapabilitiesResult>;
@@ -69,12 +74,14 @@ export interface ITurboFileSshService {
 	 */
 	movePathsIntoDirectory(sources: readonly ITurboFileTransferEndpoint[], targetDirectory: string, options?: ITurboFileCancelableOperationOptions): Promise<ITurboFileFileOperationResult>;
 	calculatePathSize(endpoint: ITurboFileTransferEndpoint, options?: ITurboFileCancelableOperationOptions): Promise<ITurboFilePathSizeResult>;
+	writeInternalClipboardMarker(): Promise<string>;
 	readWindowsClipboardFiles(): Promise<ITurboFileWindowsClipboardFilesResult>;
 	startWindowsFileDrag(request: ITurboFileStartWindowsDragRequest): Promise<ITurboFileStartWindowsDragResult>;
 	completeWindowsFileDrag(sessionId: string): Promise<void>;
 	cancelPendingWindowsFileDrag(sessionId: string): Promise<void>;
 	readFile(endpoint: ITurboFileTransferEndpoint, options?: ITurboFileReadFileOptions): Promise<ITurboFileReadFileResult>;
 	readImage(endpoint: ITurboFileTransferEndpoint, options?: ITurboFileReadImageOptions): Promise<ITurboFileReadFileResult>;
+	readLocalGridThumbnail(path: string, width: number, size: number, firstBatch: boolean): Promise<TurboFileImageBatchPacket | undefined>;
 	/**
 	 * Reads the raw bytes of many files belonging to the same device in a single round trip (SSH: one
 	 * `cat` stream, no per-file processing). Used to load a whole visible page of image-grid
@@ -82,7 +89,7 @@ export interface ITurboFileSshService {
 	 * are absolute remote paths. Files larger than the batch limit come back with `oversized: true` so
 	 * the caller can fall back to the per-image path.
 	 */
-	readImageBatch(endpoint: ITurboFileTransferEndpoint, paths: readonly string[], maxWidth?: number): Promise<ITurboFileImageBatchEntry[]>;
+	readImageBatch(endpoint: ITurboFileTransferEndpoint, paths: readonly string[], maxWidth?: number, binary?: boolean): Promise<TurboFileImageBatchPacket[]>;
 	/** Reads file stat and original image dimensions in bounded batches for stable grid sorting. */
 	readImageMetadataBatch(endpoint: ITurboFileTransferEndpoint, paths: readonly string[]): Promise<ITurboFileImageMetadataEntry[]>;
 	createImageResource(endpoint: ITurboFileTransferEndpoint, options?: ITurboFileImageResourceOptions): Promise<ITurboFileImageResourceResult>;
@@ -101,6 +108,8 @@ export interface ITurboFileSshConnectionOptions {
 	readonly host: string;
 	readonly port: number;
 	readonly username: string;
+	/** Used to distinguish NAS personal folders from ordinary POSIX paths. */
+	readonly defaultPath?: string;
 	readonly password?: string;
 	readonly privateKey?: string;
 	readonly privateKeyPath?: string;
@@ -130,6 +139,38 @@ export interface ITurboFileFileEntry {
 	readonly permissions?: string;
 }
 
+export type TurboFileQuickLookKind = 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'zip' | 'archive' | 'folder' | 'text' | 'image' | 'thumbnail' | 'audio' | 'video' | 'info';
+
+export interface ITurboFileQuickLookRequest {
+	readonly id: string;
+	readonly endpoint: ITurboFileTransferEndpoint;
+	readonly kind: TurboFileQuickLookKind;
+	readonly showHidden: boolean;
+}
+
+// Keep binary data in a tuple so IPC does not JSON-encode the payload.
+export type TurboFileQuickLookPacket = [info: { page: number; count: number; error?: string }, bytes: VSBuffer];
+
+export interface ITurboFileDeviceSearchRequest {
+	readonly endpoint: ITurboFileTransferEndpoint;
+	readonly windows: boolean;
+	readonly showHidden: boolean;
+	readonly query: string;
+}
+
+export interface ITurboFileDeviceSearchHit {
+	readonly name: string;
+	readonly parent: string;
+}
+
+export interface ITurboFileDeviceSearchUpdate {
+	readonly hits: readonly ITurboFileDeviceSearchHit[];
+	readonly done: boolean;
+	readonly limited?: boolean;
+	readonly skipped?: boolean;
+	readonly error?: string;
+}
+
 export interface ITurboFileDirectoryListing {
 	readonly path: string;
 	readonly entries: ITurboFileFileEntry[];
@@ -144,9 +185,12 @@ export interface ITurboFileEntryStat {
 export interface ITurboFileImageBatchEntry {
 	readonly path: string;
 	readonly ok: boolean;
-	/** Base64-encoded raw file bytes when `ok`. */
+	/** Base64 for small thumbnails and legacy callers, or binary bytes after unpacking IPC. */
 	readonly content?: string;
+	readonly buffer?: VSBuffer;
 	readonly mime?: string;
+	readonly width?: number;
+	readonly height?: number;
 	/** Original source dimensions when the returned bytes were transformed into a thumbnail. */
 	readonly originalWidth?: number;
 	readonly originalHeight?: number;
@@ -155,6 +199,13 @@ export interface ITurboFileImageBatchEntry {
 	readonly message?: string;
 	/** True when the batch transport failed transiently; callers should retry instead of caching a file error. */
 	readonly transient?: boolean;
+}
+
+// The IPC serializer preserves VSBuffer directly in arrays, but JSON-encodes object properties.
+export type TurboFileImageBatchPacket = ITurboFileImageBatchEntry | [metadata: ITurboFileImageBatchEntry, payload: VSBuffer];
+
+export function unpackTurboFileImageBatchPacket(packet: TurboFileImageBatchPacket): ITurboFileImageBatchEntry {
+	return Array.isArray(packet) ? { ...packet[0], buffer: packet[1] } : packet;
 }
 
 export type TurboFileEndpointKind = 'local' | 'ssh';
@@ -426,6 +477,7 @@ export interface ITurboFilePathSizeResult extends ITurboFileFileOperationResult 
 }
 
 export interface ITurboFileWindowsClipboardFilesResult extends ITurboFileFileOperationResult {
+	readonly internalMarker?: string;
 	readonly paths: string[];
 	readonly operation: 'copy' | 'move';
 }

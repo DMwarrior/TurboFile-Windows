@@ -25,7 +25,7 @@ import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { IEditorPaneRegistry, EditorPaneDescriptor } from '../../../browser/editor.js';
-import { ActivitybarPart } from '../../../browser/parts/activitybar/activitybarPart.js';
+import { TURBOFILE_NAV_WIDTH } from '../../../browser/parts/sidebar/sidebarPart.js';
 import { ViewPane } from '../../../browser/parts/views/viewPane.js';
 import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
 import { IViewletViewOptions } from '../../../browser/parts/views/viewsViewlet.js';
@@ -93,9 +93,6 @@ const TURBOFILE_ACTIVITY_ENTRIES: TurboFileActivityEntry[] = [
 ];
 
 const TURBOFILE_VISIBLE_ACTIVITY_ENTRIES = TURBOFILE_ACTIVITY_ENTRIES.filter(entry => entry.page !== 'settings');
-
-// Match VS Code's standard activity bar; the sidebar host permits the same minimum width.
-const TURBOFILE_NAV_WIDTH = ActivitybarPart.ACTIVITYBAR_WIDTH;
 
 let turboFileTransferPageSequence = 1;
 let turboFileActivePage: TurboFileWorkbenchPage = 'transfer';

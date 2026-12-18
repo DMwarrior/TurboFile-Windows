@@ -16,13 +16,15 @@ import { performance } from 'node:perf_hooks';
 import { deflateSync } from 'node:zlib';
 import { app, BrowserWindow, clipboard, nativeImage, protocol } from 'electron';
 import { CancellationToken } from '../../../base/common/cancellation.js';
+import { VSBuffer } from '../../../base/common/buffer.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { IDisposable } from '../../../base/common/lifecycle.js';
 import { localize } from '../../../nls.js';
 import { IStateService } from '../../state/node/state.js';
-import { ITurboFileBatchTransferFailure, ITurboFileBatchTransferItem, ITurboFileBatchTransferRequest, ITurboFileBatchTransferResult, ITurboFileCancelableOperationOptions, ITurboFileDependencyInstallResult, ITurboFileDirectoryListing, ITurboFileEntryStat, ITurboFileFileEntry, ITurboFileFileOperationResult, ITurboFileImageBatchEntry, ITurboFileImageMetadataEntry, ITurboFileImageResourceOptions, ITurboFileImageResourceResult, ITurboFileMoveToTrashRequest, ITurboFilePathSizeResult, ITurboFileReadFileOptions, ITurboFileReadFileResult, ITurboFileReadImageOptions, ITurboFileRemoteCapabilities, ITurboFileRemoteCapabilitiesResult, ITurboFileRenameTrashItemRequest, ITurboFileRestoreTrashPathsRequest, ITurboFileRestoreTrashRequest, ITurboFileSshConnectionOptions, ITurboFileSshConnectionResult, ITurboFileSshService, ITurboFileSshTerminalSession, ITurboFileStartWindowsDragRequest, ITurboFileStartWindowsDragResult, ITurboFileTransferAttempt, ITurboFileTransferEndpoint, ITurboFileTransferProgressEvent, ITurboFileTransferRequest, ITurboFileTransferResult, ITurboFileTrashDevice, ITurboFileTrashItem, ITurboFileTrashItemResult, ITurboFileTrashItemsRequest, ITurboFileTrashListing, ITurboFileTrashOperationResult, ITurboFileTrashSource, ITurboFileTrashState, ITurboFileWindowsClipboardFilesResult, TurboFileContentEncoding, TurboFileFileType, TurboFileTransferAttemptProtocol, TurboFileTransferDependency, TurboFileTransferProtocol } from '../common/turbofile.js';
+import type { ITurboFileQuickLookRequest, TurboFileQuickLookPacket } from '../common/turbofile.js';
+import { ITurboFileBatchTransferFailure, ITurboFileBatchTransferItem, ITurboFileBatchTransferRequest, ITurboFileBatchTransferResult, ITurboFileCancelableOperationOptions, ITurboFileDependencyInstallResult, ITurboFileDirectoryListing, ITurboFileEntryStat, ITurboFileFileEntry, ITurboFileFileOperationResult, ITurboFileImageBatchEntry, ITurboFileImageMetadataEntry, ITurboFileImageResourceOptions, ITurboFileImageResourceResult, ITurboFileMoveToTrashRequest, ITurboFilePathSizeResult, ITurboFileReadFileOptions, ITurboFileReadFileResult, ITurboFileReadImageOptions, ITurboFileRemoteCapabilities, ITurboFileRemoteCapabilitiesResult, ITurboFileRenameTrashItemRequest, ITurboFileRestoreTrashPathsRequest, ITurboFileRestoreTrashRequest, ITurboFileSshConnectionOptions, ITurboFileSshConnectionResult, ITurboFileSshService, ITurboFileSshTerminalSession, ITurboFileStartWindowsDragRequest, ITurboFileStartWindowsDragResult, ITurboFileTransferAttempt, ITurboFileTransferEndpoint, ITurboFileTransferProgressEvent, ITurboFileTransferRequest, ITurboFileTransferResult, ITurboFileTrashDevice, ITurboFileTrashItem, ITurboFileTrashItemResult, ITurboFileTrashItemsRequest, ITurboFileTrashListing, ITurboFileTrashOperationResult, ITurboFileTrashSource, ITurboFileTrashState, ITurboFileWindowsClipboardFilesResult, TurboFileContentEncoding, TurboFileImageBatchPacket, TurboFileFileType, TurboFileTransferAttemptProtocol, TurboFileTransferDependency, TurboFileTransferProtocol } from '../common/turbofile.js';
 import { resolveTerminalEncoding } from '../../../base/node/terminalEncoding.js';
-import { buildTurboFileRemoteExtractCommand, isTurboFileTarFamilyArchivePath } from '../common/turbofileArchiveExtract.js';
+import { buildTurboFileRemoteExtractCommand, buildTurboFileRemoteZipCommand, getTurboFileArchivePath, isTurboFileTarFamilyArchivePath } from '../common/turbofileArchiveExtract.js';
 import { runTurboFileBatchTransferFlow, runTurboFileConcurrentBatchAttempt } from '../common/turbofileBatchTransferFlow.js';
 import { createLocalBatchTarPlans, createRemoteBatchTarSourcePlan, createTarNullListBuffer, isTurboFileBatchCommandSafe, requiresLocalTarSafeRootAlias } from '../common/turbofileBatchTarPlan.js';
 import { getTurboFileTarParentDirectories, runTurboFileParallelTarTasks } from '../common/turbofileParallelTar.js';
@@ -34,12 +36,18 @@ import { ITurboFilePreparedDirectRouteSnapshot, TurboFilePreparedDirectRouteCach
 import { ITurboFileDeviceMonitorSnapshot } from '../common/turbofileDeviceMonitor.js';
 import { TurboFileDeviceMonitor } from '../node/turbofileDeviceMonitor.js';
 import { TurboFileSshHandshakeQueue } from '../node/turbofileSshHandshakeQueue.js';
+import { tryReadTurboFileWindowsDirectory } from '../node/turbofileWindowsDirectory.js';
+import { TurboFileBmpThumbnails } from '../node/turbofileBmpThumbnails.js';
+import { readLocalSearchDirectory, TurboFileDeviceSearch, turboFilePosixSearchScript } from '../node/turbofileDeviceSearch.js';
+import type { ITurboFileDeviceSearchRequest, ITurboFileDeviceSearchUpdate } from '../common/turbofile.js';
+import { turboFileReadSmallImages } from '../node/turbofileImageBatch.js';
 import { buildTurboFilePosixMoveCaptureCommand, buildTurboFilePosixMoveCleanupCommand, captureTurboFileLocalMoveSnapshots, captureTurboFileRemoteMoveSnapshots, decodeTurboFileRemoteMoveSnapshots, encodeTurboFileMoveCapturePaths, encodeTurboFileMoveCleanupSnapshot, ITurboFileMoveSnapshot } from '../node/turbofileMoveSafety.js';
 import { discoverTurboFileSavedSshDevices } from '../node/turbofileSavedSsh.js';
 import { TurboFileDirectDataError, TurboFileDirectSshRoute, TurboFileDirectUnavailableError, TurboFileDirectVerification } from '../common/turbofileDirectRoute.js';
 import { coordinateTurboFileDirectRouteProbe } from '../common/turbofileDirectRouteProbe.js';
 import { createTurboFileRsyncMappedGroups, createTurboFileRsyncSourceGroups } from '../common/turbofileRsyncBatchPlan.js';
 import { getRemoteDirectoryReadRetryDelay, REMOTE_DIRECTORY_READ_MAX_ATTEMPTS, shouldRetryRemoteDirectoryRead } from '../common/turbofileRemoteDirectoryRetry.js';
+import { getRemoteDirectoryFallbackPaths, isTurboFileSftpHome } from '../common/turbofileRemoteHome.js';
 import { createPosixNativeBatchTransferPlan, createPosixPortableBatchTransferPlan } from '../common/turbofileRemoteNativeBatchPlan.js';
 import { buildPosixHeartbeatFunction } from '../common/turbofilePosixHeartbeat.js';
 import { buildPosixMoveProgressFunction, TurboFileMoveProgressParser } from '../common/turbofileMoveProgress.js';
@@ -54,6 +62,7 @@ import { getTurboFileTransferDeviceKey, TurboFileTransferScheduler } from '../co
 import { combineTurboFileTrashOperationResults, createTurboFileKeepBothName, createTurboFileTrashItemId, getTurboFileTrashDeviceIdentity, isTurboFileProtectedTrashSource, isTurboFileTrashMetadata, resolveTurboFileTrashChildPaths, runTurboFileTrashFallback, sortTurboFileTrashItems } from '../common/turbofileTrash.js';
 import { createWindowsDragFakeDirectoryName, createWindowsShellAssociationChangedScript, isValidWindowsDragToken, normalizeWindowsCopyHookDestination, TURBOFILE_WINDOWS_DRAG_ACTIVE_DIR, TURBOFILE_WINDOWS_DRAG_APP_DIR, TURBOFILE_WINDOWS_DRAG_ROOT_DIR, TURBOFILE_WINDOWS_DRAG_TARGETS_DIR } from '../common/turbofileWindowsDrag.js';
 import { normalizeWindowsTransferPaths } from '../common/turbofileWindowsPath.js';
+import { IWindowsClipboardSelection, isWindowsClipboardPath, readWindowsClipboardSelection } from '../node/turbofileWindowsClipboard.js';
 
 const DEFAULT_READ_LIMIT = 10 * 1024 * 1024;
 const DEFAULT_IMAGE_SOURCE_LIMIT = 128 * 1024 * 1024;
@@ -68,6 +77,7 @@ const REMOTE_IMAGE_THUMBNAIL_TIMEOUT_MS = 25000;
 // A small global cap keeps thumbnail generation under that ceiling (leaving channels free for
 // directory/SFTP work) while still loading several images in parallel.
 const SSH_IMAGE_READ_MAX_CONCURRENCY = 6;
+const TURBOFILE_CLIPBOARD_FORMAT = 'application/x-turbofile-transfer-id';
 const REMOTE_DIRECTORY_READ_TIMEOUT_MS = 8000;
 // Fast `find`-based listing is bounded by silence (no output) rather than total duration so large
 // directories that legitimately take many seconds to enumerate still load instead of being killed.
@@ -668,6 +678,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	private readonly hiddenLocalTrashContainers = new Set<string>();
 	private localWindowsRsyncSourceConnectionPromise: Promise<ITurboFileSshConnectionOptions | undefined> | undefined;
 	private imageThumbnailCacheTrimPromise: Promise<void> | undefined;
+	private readonly bmpThumbnails = new TurboFileBmpThumbnails();
 	private readonly imageResourceDescriptors = new Map<string, ITurboFileImageResourceDescriptor>();
 	private imageResourceCleanupTimer: ReturnType<typeof setInterval> | undefined;
 	private windowsDragCopyHookRegistrationPromise: Promise<void> | undefined;
@@ -730,6 +741,246 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 
 	onDynamicSshTerminalExit(sessionId: string): Event<number | undefined> {
 		return this.terminalSessions.get(sessionId)?.exitEmitter.event ?? Event.None;
+	}
+
+	private readonly quickLookPages = new Map<string, (page: number) => void>();
+
+	async turnQuickLookPage(id: string, page: number): Promise<void> {
+		this.quickLookPages.get(id)?.(page);
+	}
+
+	// One subscription owns one file. Cancelling a page never closes a shared SFTP connection.
+	onDynamicQuickLook(request: ITurboFileQuickLookRequest): Event<TurboFileQuickLookPacket> {
+		let controller: AbortController | undefined;
+		let source: Buffer | undefined;
+		let pages = 1;
+		const cache = new Map<number, TurboFileQuickLookPacket>();
+		const load = async (page: number, signal: AbortSignal): Promise<TurboFileQuickLookPacket> => {
+			const { endpoint, kind, showHidden } = request;
+			if (kind === 'folder') {
+				const lines: string[] = [];
+				const add = (name: string, folder: boolean) => {
+					if (name !== '.' && name !== '..' && (showHidden || !name.startsWith('.'))) {
+						lines.push(name + (folder ? '/' : ''));
+					}
+					return lines.length > 500;
+				};
+				if (endpoint.kind === 'local') {
+					for await (const entry of await fsp.opendir(endpoint.path)) {
+						if (signal.aborted || add(entry.name, entry.isDirectory())) {
+							break;
+						}
+					}
+				} else {
+					const entries = await this.withDirectorySftp(endpoint, sftp => this.readRemoteDirectory(sftp, endpoint.path));
+					for (const entry of entries) {
+						if (signal.aborted || add(entry.filename, entry.attrs.isDirectory())) {
+							break;
+						}
+					}
+				}
+				return [{ page, count: 1 }, VSBuffer.fromString(JSON.stringify({ lines: lines.slice(0, 500), truncated: lines.length > 500 }))];
+			}
+			if (kind === 'thumbnail' && endpoint.kind === 'local') {
+				const image = await nativeImage.createThumbnailFromPath(endpoint.path, { width: 1600, height: 1600 });
+				return [{ page, count: 1 }, VSBuffer.wrap(image.toPNG())];
+			}
+			if (kind === 'text') {
+				const { bytes, size } = await this.readQuickLookBytes(endpoint, page, signal);
+				return [{ page, count: Math.max(1, Math.ceil(size / 65536)) }, VSBuffer.wrap(bytes)];
+			}
+			source ??= (await this.readQuickLookBytes(endpoint, undefined, signal)).bytes;
+			signal.throwIfAborted();
+			if (kind === 'image' || kind === 'audio' || kind === 'video') {
+				return [{ page, count: 1 }, VSBuffer.wrap(source)];
+			}
+			const archive = kind === 'archive';
+			const command = archive ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : join(app.getAppPath(), 'resources', 'turbofile', 'quickLook-x64.exe');
+			const args = archive ? ['-tf', '-'] : [kind, String(page)];
+			const resultBuffer = await new Promise<Buffer>((resolve, reject) => {
+				const child = execFile(command, args, { encoding: 'buffer', timeout: 12000, windowsHide: true, signal, maxBuffer: 21 * 1024 * 1024 }, (error, stdout) => {
+					if (error) {
+						reject(new Error('无法读取预览，文件可能已加密、损坏或超出预览限制。'));
+					} else {
+						resolve(stdout);
+					}
+				});
+				// A decoder may exit before consuming all input. The exit callback reports the error.
+				child.stdin?.on('error', () => {}).end(source);
+			});
+			if (archive) {
+				const lines = resultBuffer.toString().trimEnd().split(/\r?\n/, 301);
+				return [{ page, count: 1 }, VSBuffer.fromString(JSON.stringify({ lines: lines.slice(0, 300), truncated: lines.length > 300 }))];
+			}
+			const count = resultBuffer.length > 4 ? resultBuffer.readUInt32LE() : 0;
+			if (count <= page) {
+				throw new Error('无法读取此页。');
+			}
+			return [{ page, count }, VSBuffer.wrap(resultBuffer.subarray(4))];
+		};
+		const turn = (page: number) => {
+			if (!Number.isSafeInteger(page) || page < 0 || page >= pages) {
+				return;
+			}
+			controller?.abort();
+			const cached = cache.get(page);
+			if (cached) {
+				emitter.fire(cached);
+				return;
+			}
+			controller = new AbortController();
+			const { signal } = controller;
+			void load(page, signal).then(packet => {
+				if (signal.aborted) {
+					return;
+				}
+				pages = packet[0].count;
+				if (pages === 1) {
+					source = undefined;
+				} else {
+					if (cache.size >= 3) {
+						cache.delete(cache.keys().next().value!);
+					}
+					cache.set(page, packet);
+				}
+				emitter.fire(packet);
+			}, error => {
+				if (!signal.aborted) {
+					emitter.fire([{ page, count: pages, error: error instanceof Error ? error.message : String(error) }, VSBuffer.alloc(0)]);
+				}
+			});
+		};
+		const emitter = new Emitter<TurboFileQuickLookPacket>({
+			onDidAddFirstListener: () => {
+				this.quickLookPages.set(request.id, turn);
+				turn(0);
+			},
+			onDidRemoveLastListener: () => {
+				controller?.abort();
+				this.quickLookPages.delete(request.id);
+				cache.clear();
+				source = undefined;
+			}
+		});
+		return emitter.event;
+	}
+
+	private async readQuickLookBytes(endpoint: ITurboFileTransferEndpoint, page: number | undefined, signal: AbortSignal): Promise<{ bytes: Buffer; size: number }> {
+		const start = (page ?? 0) * 65536;
+		const allocate = (size: number) => {
+			signal.throwIfAborted();
+			if (!Number.isSafeInteger(size) || size < start || (page === undefined && size > 64 * 1024 * 1024)) {
+				throw new Error('文件过大或已发生变化，无法快速预览。');
+			}
+			return Buffer.allocUnsafe(page === undefined ? size : Math.min(65536, size - start));
+		};
+		if (endpoint.kind === 'local') {
+			const file = await fsp.open(endpoint.path, 'r');
+			try {
+				const stat = await file.stat();
+				if (!stat.isFile()) {
+					throw new Error('无法预览此文件。');
+				}
+				const bytes = allocate(stat.size);
+				let offset = 0;
+				while (offset < bytes.length) {
+					signal.throwIfAborted();
+					const { bytesRead } = await file.read(bytes, offset, Math.min(1024 * 1024, bytes.length - offset), start + offset);
+					if (!bytesRead) {
+						throw new Error('文件已发生变化。');
+					}
+					offset += bytesRead;
+				}
+				return { bytes, size: stat.size };
+			} finally {
+				await file.close();
+			}
+		}
+		return this.withDirectorySftp(endpoint, async sftp => {
+			signal.throwIfAborted();
+			const handle = await this.openRemoteFile(sftp, endpoint.path, 'r');
+			try {
+				const stat = await this.getSftpOperationWatchdog(sftp).run(() => new Promise<ISFTPStats>((resolve, reject) => {
+					sftp.fstat(handle, (error, result) => error ? reject(error) : resolve(result));
+				}), SFTP_REQUEST_TIMEOUT_MS, '读取文件属性超时。');
+				if (!stat.isFile()) {
+					throw new Error('无法预览此文件。');
+				}
+				const bytes = allocate(stat.size);
+				for (let offset = 0; offset < bytes.length; offset += REMOTE_DIRECT_READ_CHUNK_BYTES) {
+					signal.throwIfAborted();
+					const chunk = bytes.subarray(offset, offset + REMOTE_DIRECT_READ_CHUNK_BYTES);
+					await this.readRemoteFileChunkExact(sftp, handle, chunk, chunk.length, start + offset, endpoint.path);
+				}
+				return { bytes, size: stat.size };
+			} finally {
+				await this.closeRemoteFile(sftp, handle);
+			}
+		});
+	}
+
+	onDynamicDeviceSearch(request: ITurboFileDeviceSearchRequest): Event<ITurboFileDeviceSearchUpdate> {
+		const controller = new AbortController();
+		const emitter = new Emitter<ITurboFileDeviceSearchUpdate>({
+			onDidAddFirstListener: () => {
+				const search = new TurboFileDeviceSearch(request.query, request.showHidden, controller.signal, event => emitter.fire(event));
+				const timer = setInterval(() => search.flush(), 200);
+				void this.runDeviceSearch(request, search).then(
+					() => search.flush(true),
+					error => search.flush(true, error instanceof Error ? error.message : String(error))
+				).finally(() => clearInterval(timer));
+			},
+			onDidRemoveLastListener: () => controller.abort()
+		});
+		return emitter.event;
+	}
+
+	private async runDeviceSearch({ endpoint, windows }: ITurboFileDeviceSearchRequest, search: TurboFileDeviceSearch): Promise<void> {
+		if (search.stopped) {
+			return;
+		}
+		if (endpoint.kind === 'local') {
+			if (windows && await search.tryWindows(app?.getAppPath(), endpoint.path)) {
+				return;
+			}
+			await search.walk(endpoint.path, windows, readLocalSearchDirectory, 4);
+			return;
+		}
+		if (!endpoint.connection) {
+			throw new Error('Missing SSH connection');
+		}
+		const config = await this.createConnectConfig(endpoint.connection);
+		if (!config.ok) {
+			throw new Error(config.message);
+		}
+		// Never abort a file transfer or a pane's directory session when the query changes.
+		const client = await this.connect(config.config, undefined, created => {
+			search.signal.addEventListener('abort', () => created.end(), { once: true });
+		}, () => search.stopped);
+		try {
+			if (!windows && endpoint.preferredProtocol !== 'sftp' && !isTurboFileSftpHome(endpoint.connection, '/home')) {
+				const command = 'python3 -I -B -S -u -c ' + quotePosixShellArg(turboFilePosixSearchScript);
+				const complete = await search.tryPosix(endpoint.path, (input, onStdout) =>
+					this.execRemote(client, command, { input, onStdout, inactivityTimeoutMs: 15000 }));
+				if (complete) {
+					return;
+				}
+			}
+			if (search.stopped) {
+				return;
+			}
+			const sftp = await this.openSftp(client);
+			await search.walk(endpoint.path, windows, async directory => {
+				const list = await this.readRemoteDirectory(sftp, windows ? directory.replace(/\\/g, '/') : directory);
+				return list.map(({ filename, attrs }) => ({
+					name: filename,
+					isDirectory: () => attrs.isDirectory(),
+					isSymbolicLink: () => attrs.isSymbolicLink()
+				}));
+			}, 3, () => this.getSftpOperationWatchdog(sftp).throwIfFailed());
+		} finally {
+			client.end();
+		}
 	}
 
 	onDynamicTransferProgress(progressId: string): Event<ITurboFileTransferProgressEvent> {
@@ -908,8 +1159,14 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				return this.createRemoteDirectoryListingResult(cacheKey, listingGeneration, namesOnly, listing);
 			} catch (error) {
 				lastError = error;
-				if (this.remoteDirectoryListingGenerations.isCurrent(cacheKey, listingGeneration)) {
-					this.remoteDirectoryListingCache.delete(cacheKey);
+				if (!this.remoteDirectoryListingGenerations.isCurrent(cacheKey, listingGeneration)) {
+					throw error;
+				}
+				this.remoteDirectoryListingCache.delete(cacheKey);
+				// Names-only reads are speculative. Retrying a slow child by closing the shared
+				// session also aborts unrelated foreground reads and amplifies the original timeout.
+				if (namesOnly) {
+					throw error;
 				}
 				const retryable = shouldRetryRemoteDirectoryRead(error);
 				// Path and permission errors must not interrupt other reads on the shared connection.
@@ -994,6 +1251,10 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	async listLocalDirectory(path: string, _refresh = false): Promise<ITurboFileDirectoryListing> {
+		const nativeEntries = await tryReadTurboFileWindowsDirectory(app?.getAppPath(), path, false);
+		if (nativeEntries) {
+			return { path, entries: nativeEntries.sort(compareFileEntries) };
+		}
 		const dirents = await fsp.readdir(path, { withFileTypes: true });
 		const visibleNames = await getWindowsExplorerVisibleLocalNames(path);
 		const entries = (await mapLimit(dirents.filter(dirent => !visibleNames || visibleNames.has(dirent.name)), LOCAL_DIRECTORY_STAT_CONCURRENCY, async dirent => {
@@ -1020,6 +1281,10 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	async listLocalDirectoryNames(path: string, _refresh = false): Promise<ITurboFileDirectoryListing> {
+		const nativeEntries = await tryReadTurboFileWindowsDirectory(app?.getAppPath(), path, true);
+		if (nativeEntries) {
+			return { path, entries: nativeEntries.sort(compareFileEntries) };
+		}
 		const dirents = await fsp.readdir(path, { withFileTypes: true });
 		const visibleNames = await getWindowsExplorerVisibleLocalNames(path);
 		const entries = dirents
@@ -5322,7 +5587,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 						// allowing the same account to create directories through its SSH shell.
 						// Try that path only for an explicit permission-style SFTP failure; all
 						// other errors keep the normal bounded transport retry behavior below.
-						if (!looksLikeWindowsPath(endpoint.path) && isRemotePermissionError(error)) {
+						if (!looksLikeWindowsPath(endpoint.path) && isRemotePermissionError(error) && !(endpoint.connection && isTurboFileSftpHome(endpoint.connection, endpoint.path))) {
 							try {
 								await this.withSshClient(endpoint, client => this.execRemote(client, buildPortablePosixMkdir(endpoint.path)), undefined);
 								break;
@@ -5391,10 +5656,11 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			trashResults = await this.moveRemotePathsToTrash(validSources, deviceIdentity, request.progressId);
 		} else {
 			const workerLimit = validSources.some(source => source.type === 'directory') ? BATCH_TRANSFER_DIRECTORY_WORKERS : BATCH_TRANSFER_WORKERS;
+			const preparedRoots = new Set<string>();
 			trashResults = await mapLimit(validSources, workerLimit, async source => {
 				try {
 					this.throwIfTransferCanceled(request.progressId);
-					const item = await this.moveLocalPathToTrash(source, deviceIdentity);
+					const item = await this.moveLocalPathToTrash(source, deviceIdentity, preparedRoots);
 					this.clearRemoteDirectoryListingCache(source.endpoint);
 					return { id: item.id, path: source.endpoint.path, ok: true, message: 'Moved to recycle bin.' } satisfies ITurboFileTrashItemResult;
 				} catch (error) {
@@ -5718,7 +5984,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		};
 	}
 
-	private async moveLocalPathToTrash(source: ITurboFileTrashSource, deviceIdentity: string): Promise<ITurboFileTrashItem> {
+	private async moveLocalPathToTrash(source: ITurboFileTrashSource, deviceIdentity: string, preparedRoots: Set<string>): Promise<ITurboFileTrashItem> {
 		const { trashRoot, volumeId } = this.resolveLocalTrashRoot(source.endpoint.path, deviceIdentity);
 		const filesDirectory = join(trashRoot, 'files');
 		const infoDirectory = join(trashRoot, 'info');
@@ -5738,12 +6004,32 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			payloadPath,
 			deviceIdentity
 		};
-		await fsp.mkdir(filesDirectory, { recursive: true });
-		await fsp.mkdir(infoDirectory, { recursive: true });
+		// Share only successful preparation within this batch. One worker's failure
+		// must never send other workers into the permanent-delete fallback.
+		const reused = preparedRoots.has(trashRoot);
+		if (!reused) {
+			await fsp.mkdir(filesDirectory, { recursive: true });
+			await fsp.mkdir(infoDirectory, { recursive: true });
+			preparedRoots.add(trashRoot);
+		}
 		await this.hideLocalTrashContainer(trashRoot);
-		await fsp.writeFile(pendingPath, JSON.stringify(item), { encoding: 'utf8', flag: 'wx' });
+		const withDirectory = async (directory: string, operation: () => Promise<void>) => {
+			try {
+				await operation();
+			} catch (error) {
+				// A concurrent cleanup may have removed the bin between items.
+				// Retry only a missing destination directory, never a missing source.
+				if (!reused || (error as NodeJS.ErrnoException).code !== 'ENOENT' || await this.localPathExists(directory)) {
+					throw error;
+				}
+				preparedRoots.delete(trashRoot);
+				await fsp.mkdir(directory, { recursive: true });
+				await operation();
+			}
+		};
+		await withDirectory(infoDirectory, () => fsp.writeFile(pendingPath, JSON.stringify(item), { encoding: 'utf8', flag: 'wx' }));
 		try {
-			await fsp.rename(source.endpoint.path, payloadPath);
+			await withDirectory(filesDirectory, () => fsp.rename(source.endpoint.path, payloadPath));
 			await fsp.rename(pendingPath, metadataPath);
 		} catch (error) {
 			const sourceStillExists = await this.localPathExists(source.endpoint.path);
@@ -6766,14 +7052,28 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
+	async writeInternalClipboardMarker(): Promise<string> {
+		// Only an opaque id leaves the renderer. The clipboard must never contain device credentials.
+		const marker = randomUUID();
+		clipboard.writeBuffer(TURBOFILE_CLIPBOARD_FORMAT, Buffer.from(marker));
+		if (clipboard.readBuffer(TURBOFILE_CLIPBOARD_FORMAT).toString() !== marker) {
+			throw new Error('Unable to write the file clipboard.');
+		}
+		return marker;
+	}
+
 	async readWindowsClipboardFiles(): Promise<ITurboFileWindowsClipboardFilesResult> {
 		try {
-			const paths = await readWindowsClipboardFilePaths();
+			const internalMarker = clipboard.readBuffer(TURBOFILE_CLIPBOARD_FORMAT).toString();
+			if (internalMarker) {
+				return { ok: true, message: '', paths: [], operation: 'copy', internalMarker };
+			}
+			const { paths, operation } = await readWindowsClipboardFilePaths();
 			return {
 				ok: paths.length > 0,
 				message: paths.length > 0 ? 'Windows clipboard files loaded.' : 'No Windows files in clipboard.',
 				paths,
-				operation: readWindowsClipboardOperation()
+				operation
 			};
 		} catch (error) {
 			return {
@@ -7100,6 +7400,15 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
+	async readLocalGridThumbnail(path: string, width: number, size: number, firstBatch: boolean): Promise<TurboFileImageBatchPacket | undefined> {
+		try {
+			return await this.bmpThumbnails.readLocal(app.getAppPath(), path, width, size, firstBatch);
+		} catch {
+			// Optional acceleration. The regular reader owns all errors and retries.
+		}
+		return undefined;
+	}
+
 	async readImage(endpoint: ITurboFileTransferEndpoint, options: ITurboFileReadImageOptions = {}): Promise<ITurboFileReadFileResult> {
 		const encoding = options.encoding ?? 'base64';
 		try {
@@ -7128,7 +7437,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	async readImageBatch(endpoint: ITurboFileTransferEndpoint, paths: readonly string[], maxWidth = 0): Promise<ITurboFileImageBatchEntry[]> {
+	async readImageBatch(endpoint: ITurboFileTransferEndpoint, paths: readonly string[], maxWidth = 0, binary = false): Promise<TurboFileImageBatchPacket[]> {
 		const targets = [...new Set(paths.filter(path => !!path))];
 		if (!targets.length) {
 			return [];
@@ -7168,7 +7477,21 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				inactivityMessage: 'Image batch read produced no output.',
 				timeoutMs: REMOTE_DIRECTORY_READ_MAX_TIMEOUT_MS
 			}));
-			return parseImageBatchOutput(output);
+			const packets = parseImageBatchOutput(output, binary);
+			if (binary && maxWidth > 0) {
+				for (let i = 0; i < packets.length; i++) {
+					const packet = packets[i];
+					if (Array.isArray(packet) && packet[0].mime === 'image/bmp' && packet[1].byteLength > 320 * 1024) {
+						const bytes = packet[1].buffer;
+						const bmp = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+						const scaled = await this.bmpThumbnails.scale(app.getAppPath(), packet[0].path, bmp, maxWidth).catch(() => undefined);
+						if (Array.isArray(scaled) && scaled[1].byteLength <= 320 * 1024) {
+							packets[i] = scaled;
+						}
+					}
+				}
+			}
+			return packets;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			return targets.map(path => ({ path, ok: false, message, transient: true }));
@@ -7504,15 +7827,18 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	private async compressPathCore(endpoint: ITurboFileTransferEndpoint, targetPath?: string, progressId?: string): Promise<ITurboFileFileOperationResult> {
 		try {
 			this.throwIfTransferCanceled(progressId);
-			const archivePath = targetPath ?? getDefaultArchivePath(endpoint.path, endpoint.kind === 'local' ? 'zip' : 'tar.gz');
+			const archivePath = getTurboFileArchivePath(endpoint.path, targetPath);
 			if (endpoint.kind === 'local') {
 				await this.runCancelableLocalCommand('tar.exe', [...await this.getLocalTarCharsetArgs(), '-a', '-cf', archivePath, '-C', dirname(endpoint.path), basename(endpoint.path)], {}, progressId);
+			} else if (endpoint.connection && (isTurboFileSftpHome(endpoint.connection, endpoint.path) || isTurboFileSftpHome(endpoint.connection, archivePath))) {
+				await this.compressRemotePathWithSftp(endpoint, archivePath, progressId);
 			} else {
+				const command = buildRemoteCompressCommand(endpoint.path, archivePath);
 				await this.runRemoteMutationWithSftpFallback(
 					endpoint,
 					'compress',
 					progressId,
-					() => this.withSshClient(endpoint, client => this.execRemote(client, `mkdir -p ${quotePosixShellArg(getRemoteParentPath(archivePath))} && tar -czf ${quotePosixShellArg(archivePath)} -C ${quotePosixShellArg(getRemoteParentPath(endpoint.path))} ${quotePosixShellArg(getTransferName(endpoint.path))}`, { progressId }), progressId),
+					() => this.withSshClient(endpoint, client => this.execRemote(client, command, { progressId }), progressId),
 					undefined,
 					() => this.compressRemotePathWithSftp(endpoint, archivePath, progressId)
 				);
@@ -8465,7 +8791,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const tempRoot = join(tmpdir(), `turbofile-remote-compress-${randomUUID()}`);
 		const sourceDirectory = join(tempRoot, 'source');
 		const localSourcePath = join(sourceDirectory, getTransferName(endpoint.path) || 'item');
-		const localArchivePath = join(tempRoot, basename(archivePath) || 'archive.tar.gz');
+		const localArchivePath = join(tempRoot, /\.zip$/i.test(archivePath) ? 'archive.zip' : 'archive.tar.gz');
 		try {
 			await fsp.mkdir(sourceDirectory, { recursive: true });
 			await this.withDirectorySftp(endpoint, async sftp => {
@@ -11925,7 +12251,17 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const sourceBuffer = endpoint.kind === 'local'
 			? await this.readLocalFileBuffer(endpoint.path, sourceMaxBytes)
 			: await this.readRemoteFileBuffer(endpoint, sourceMaxBytes);
-		const sourceSize = getImageSize(sourceBuffer);
+		const bmpSize = getBmpImageSize(sourceBuffer);
+		let decoded: Electron.NativeImage | undefined;
+		let sourceSize = bmpSize;
+		if (!sourceSize) {
+			try {
+				decoded = nativeImage.createFromBuffer(sourceBuffer);
+				sourceSize = decoded.isEmpty() ? undefined : decoded.getSize();
+			} catch {
+				// Preserve the original-image fallback for unsupported formats.
+			}
+		}
 		const sourceMime = getMimeType(endpoint.path);
 		if (sourceMime === 'image/bmp') {
 			const bmp = tryCreateBmpPngVariant(sourceBuffer, targetWidth, targetHeight);
@@ -11954,7 +12290,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			};
 		}
 		try {
-			const transformed = this.transformImageBuffer(sourceBuffer, endpoint.path, targetWidth, targetHeight, quality, format);
+			const transformed = this.transformImageBuffer(sourceBuffer, endpoint.path, targetWidth, targetHeight, quality, format, decoded);
 			return transformed;
 		} catch (error) {
 			if (sourceMime.startsWith('image/')) {
@@ -12396,8 +12732,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	private transformImageBuffer(buffer: Buffer, path: string, targetWidth: number, targetHeight: number, quality: number, format: 'jpeg' | 'png' | 'webp'): IImageBufferResult {
-		const image = nativeImage.createFromBuffer(buffer);
+	private transformImageBuffer(buffer: Buffer, path: string, targetWidth: number, targetHeight: number, quality: number, format: 'jpeg' | 'png' | 'webp', decoded?: Electron.NativeImage): IImageBufferResult {
+		const image = decoded ?? nativeImage.createFromBuffer(buffer);
 		if (image.isEmpty()) {
 			throw new Error('Unsupported image format.');
 		}
@@ -12979,12 +13315,15 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private async readRemoteDirectoryWithFallback(sftp: ISFTPWrapper, client: ISSHClient, options: ITurboFileSshConnectionOptions, remotePath: string, namesOnly = false): Promise<IRemoteDirectoryReadResult> {
+		if (isTurboFileSftpHome(options, remotePath)) {
+			return { path: remotePath, entries: await this.readRemoteDirectory(sftp, remotePath) };
+		}
 		try {
 			return { path: remotePath, entries: await this.readRemoteDirectoryFast(client, sftp, remotePath, namesOnly) };
 		} catch (firstError) {
 			for (const fallbackPath of getRemoteDirectoryFallbackPaths(options, remotePath)) {
 				try {
-					return { path: fallbackPath, entries: await this.readRemoteDirectoryFast(client, sftp, fallbackPath, namesOnly) };
+					return { path: fallbackPath, entries: await this.readRemoteDirectory(sftp, fallbackPath) };
 				} catch {
 					// Try the next SFTP-visible spelling for devices with chrooted home paths.
 				}
@@ -13730,7 +14069,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		if (!uniqueDirectories.length) {
 			return;
 		}
-		if (endpoint.kind === 'ssh' && !uniqueDirectories.some(looksLikeWindowsPath)) {
+		if (endpoint.kind === 'ssh' && endpoint.connection && !isTurboFileSftpHome(endpoint.connection, endpoint.path) && !uniqueDirectories.some(looksLikeWindowsPath)) {
 			try {
 				await this.withDirectorySshClient(endpoint, async client => {
 					for (let index = 0; index < uniqueDirectories.length; index += SFTP_DIRECTORY_MKDIR_BATCH_SIZE) {
@@ -14060,73 +14399,30 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 }
 
-async function readWindowsClipboardFilePaths(): Promise<string[]> {
-	const paths: string[] = [];
-	const acceptPath = (path: string): void => {
-		const candidate = path.trim().replace(/^"|"$/g, '').replace(/^file:\/\/\/?/i, '');
-		if (!isWindowsClipboardPath(candidate)) {
-			return;
-		}
-
-		paths.push(candidate);
-	};
-
-	for (const path of await readWindowsClipboardDropListPaths().catch(() => [])) {
-		acceptPath(path);
-	}
-	for (const path of parseWindowsClipboardBuffer(clipboard.readBuffer('FileNameW'), 'utf16le')) {
-		acceptPath(path);
-	}
-	for (const path of parseWindowsClipboardBuffer(clipboard.readBuffer('FileName'), 'utf8')) {
-		acceptPath(path);
-	}
-	for (const path of clipboard.readText('clipboard').split(/\r?\n/)) {
-		acceptPath(path);
-	}
-
-	return normalizeWindowsTransferPaths(paths, resolveLocalWindowsRealPath);
+async function readWindowsClipboardFilePaths(): Promise<IWindowsClipboardSelection> {
+	const dropList = platform() === 'win32' ? await readWindowsClipboardDropList().catch(() => Buffer.alloc(0)) : Buffer.alloc(0);
+	return readWindowsClipboardSelection(dropList, () => clipboard.readBuffer('FileNameW'), () => clipboard.readText('clipboard'));
 }
 
-async function readWindowsClipboardDropListPaths(): Promise<string[]> {
-	if (platform() !== 'win32') {
-		return [];
-	}
-
+async function readWindowsClipboardDropList(): Promise<Buffer> {
 	const script = withPowerShellDefaults(`
 Add-Type -AssemblyName System.Windows.Forms
-$items = [System.Windows.Forms.Clipboard]::GetFileDropList()
+$data = [System.Windows.Forms.Clipboard]::GetDataObject()
+if ($null -eq $data) { return }
+$items = $data.GetData([System.Windows.Forms.DataFormats]::FileDrop, $false)
+if (!$items) { return }
+$operation = 'copy'
+$effect = $data.GetData('Preferred DropEffect', $false)
+if ($effect -is [System.IO.MemoryStream] -and $effect.Length -ge 4 -and [BitConverter]::ToUInt32($effect.ToArray(), 0) -eq 2) {
+	$operation = 'move'
+}
+[Console]::Out.WriteLine($operation)
 foreach ($item in $items) {
 	if ([string]::IsNullOrWhiteSpace($item)) { continue }
 	[Console]::Out.WriteLine([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($item)))
 }
 `);
-	const stdout = await runLocalPowerShellStaScriptBuffer(script, 16 * 1024 * 1024);
-	return stdout
-		.toString('utf8')
-		.split(/\r?\n/)
-		.map(line => line.trim())
-		.filter(Boolean)
-		.map(line => Buffer.from(line, 'base64').toString('utf8'));
-}
-
-function parseWindowsClipboardBuffer(buffer: Buffer, encoding: BufferEncoding): string[] {
-	if (!buffer.byteLength) {
-		return [];
-	}
-
-	return buffer.toString(encoding).replace(/\0+$/g, '').split('\0').filter(Boolean);
-}
-
-function readWindowsClipboardOperation(): 'copy' | 'move' {
-	const dropEffect = clipboard.readBuffer('Preferred DropEffect');
-	if (dropEffect.byteLength >= 4 && (dropEffect.readUInt32LE(0) & 2) === 2) {
-		return 'move';
-	}
-	return 'copy';
-}
-
-function isWindowsClipboardPath(path: string): boolean {
-	return /^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path);
+	return runLocalPowerShellStaScriptBuffer(script, 16 * 1024 * 1024);
 }
 
 function resolveLocalWindowsRealPath(path: string): Promise<string> {
@@ -14993,28 +15289,6 @@ function ensureTrailingRemoteSlash(path: string): string {
 function trimTrailingRemoteSlash(path: string): string {
 	const trimmed = path.replace(/[\\/]+$/g, '');
 	return trimmed || '/';
-}
-
-function getRemoteDirectoryFallbackPaths(options: ITurboFileSshConnectionOptions, path: string): string[] {
-	const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-	const username = options.username;
-	const candidates: string[] = [];
-	const add = (candidate: string): void => {
-		const value = candidate.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-		if (value !== normalized && !candidates.includes(value)) {
-			candidates.push(value);
-		}
-	};
-
-	for (const prefix of [`/var/services/homes/${username}`, `/volume1/homes/${username}`]) {
-		if (normalized === prefix || normalized.startsWith(`${prefix}/`)) {
-			const suffix = normalized.substring(prefix.length);
-			add(`/home${suffix}`);
-			add(`/homes/${username}${suffix}`);
-		}
-	}
-
-	return candidates;
 }
 
 async function mapLimit<T, R>(items: readonly T[], limit: number, mapper: (item: T, index: number) => Promise<R>): Promise<R[]> {
@@ -16760,7 +17034,7 @@ function parseWindowsImageMetadataBatchOutput(output: Buffer): ITurboFileImageMe
 function buildPosixReadImagesBatchCommand(paths: readonly string[], maxBytes: number, maxWidth: number): string {
 	const list = paths.map(path => quotePosixShellArg(path)).join(' ');
 	// maxWidth <= 0 means "raw original, no downscale" (used by the single-image preview). Otherwise we
-	// downscale large originals to a thumbnail when a remote tool exists. Everything is pure shell +
+	// downscale large originals to a thumbnail when a remote tool exists. The fallback uses shell +
 	// `cat` (and an optional resize), so it works on minimal busybox shells and never depends on SFTP —
 	// boards/NAS where SFTP is flaky or no image tool exists still stream the raw bytes for the client
 	// to decode. A trailing `:` guarantees a zero exit so a single unreadable file never fails the batch.
@@ -16771,6 +17045,12 @@ function buildPosixReadImagesBatchCommand(paths: readonly string[], maxBytes: nu
 	// size: full resolution for the single-image preview (forceRaw), the thumbnail width otherwise.
 	const tiffWidth = forceRaw ? 0 : width;
 	const lines: string[] = [];
+	lines.push(`set -- ${list}`);
+	if (paths.length >= 4 && !paths.some(path => /\.tiff?$/i.test(path))) {
+		// No installation, pycache or temporary files. Large files and hosts without Python use
+		// the same per-file reader as before. This also works when the panel has no sizes yet.
+		lines.push(`if command -v python3 >/dev/null 2>&1 && python3 -ISB -c ${quotePosixShellArg(turboFileReadSmallImages)} ${Math.min(maxBytes, rawPassthrough)} "$@" 2>/dev/null; then exit 0; fi`);
+	}
 	// Always probe for an image tool: it downscales large originals AND is the only way to render TIFF.
 	// Probing is just a couple of `command -v` calls, so it stays cheap even on weak boards.
 	lines.push(`if command -v vipsthumbnail >/dev/null 2>&1; then T=vips`);
@@ -16786,11 +17066,11 @@ function buildPosixReadImagesBatchCommand(paths: readonly string[], maxBytes: nu
 	lines.push(`mkjpg(){ if [ "$3" -gt 0 ]; then case "$T" in vips) vipsthumbnail "$1" --size "$3x" -o "$2[Q=82,strip]" >/dev/null 2>&1;; magick|convert) "$T" "$1[0]" -resize "$3x" -strip -quality 82 jpg:"$2" >/dev/null 2>&1;; *) return 1;; esac; else case "$T" in vips) vipsthumbnail "$1" --size 30000x30000 -o "$2[Q=88,strip]" >/dev/null 2>&1;; magick|convert) "$T" "$1[0]" -strip -quality 88 jpg:"$2" >/dev/null 2>&1;; *) return 1;; esac; fi }`);
 	// Emit a transcoded JPEG (length-framed); returns non-zero without emitting if transcoding fails.
 	lines.push(`tojpg(){ o=$(mktemp 2>/dev/null) || o=/tmp/tfthumb.$$; oj="$o.jpg"; if dimensions "$1" && mkjpg "$1" "$oj" "$3" && [ -s "$oj" ]; then tz=$(wc -c < "$oj" 2>/dev/null | tr -d ' \\t\\n'); if [ -n "$tz" ] && [ "$tz" -le ${maxBytes} ]; then printf '%s\\n%s\\n%s\\n%s\\n' "$1" "$tz" "$originalWidth" "$originalHeight"; cat "$oj"; rm -f "$o" "$oj" 2>/dev/null; return 0; fi; fi; rm -f "$o" "$oj" 2>/dev/null; return 1; }`);
-	lines.push(`for f in ${list}; do`);
+	lines.push(`for f in "$@"; do`);
 	lines.push(`[ -f "$f" ] || continue`);
-	lines.push(`sz=$(wc -c < "$f" 2>/dev/null | tr -d ' \\t\\n'); [ -n "$sz" ] || continue`);
+	lines.push(`set -- $(wc -c < "$f" 2>/dev/null); sz=$1; [ -n "$sz" ] || continue`);
 	// TIFF can never stream raw (browsers can't decode it): always transcode, or report -1 if no tool.
-	lines.push(`case $(printf '%s' "$f" | tr 'A-Z' 'a-z') in *.tif|*.tiff) if [ -n "$T" ] && tojpg "$f" "$sz" ${tiffWidth}; then :; else printf '%s\\n-1\\n0\\n0\\n' "$f"; fi; continue;; esac`);
+	lines.push(`case "$f" in *.[tT][iI][fF]|*.[tT][iI][fF][fF]) if [ -n "$T" ] && tojpg "$f" "$sz" ${tiffWidth}; then :; else printf '%s\\n-1\\n0\\n0\\n' "$f"; fi; continue;; esac`);
 	if (forceRaw) {
 		lines.push(`emit "$f" "$sz"`);
 	} else {
@@ -16802,8 +17082,8 @@ function buildPosixReadImagesBatchCommand(paths: readonly string[], maxBytes: nu
 	return lines.join('\n');
 }
 
-function parseImageBatchOutput(buffer: Buffer): ITurboFileImageBatchEntry[] {
-	const entries: ITurboFileImageBatchEntry[] = [];
+function parseImageBatchOutput(buffer: Buffer, binary: boolean): TurboFileImageBatchPacket[] {
+	const entries: TurboFileImageBatchPacket[] = [];
 	let position = 0;
 	while (position < buffer.length) {
 		const pathEnd = buffer.indexOf(0x0a, position);
@@ -16847,13 +17127,13 @@ function parseImageBatchOutput(buffer: Buffer): ITurboFileImageBatchEntry[] {
 		// JPEG rather than by the source extension.
 		const lowerPath = path.toLowerCase();
 		const mime = lowerPath.endsWith('.tif') || lowerPath.endsWith('.tiff') ? 'image/jpeg' : getMimeType(path);
-		entries.push({
+		const metadata: ITurboFileImageBatchEntry = {
 			path,
 			ok: true,
-			content: bytes.toString('base64'),
 			mime,
 			...(Number.isFinite(originalWidth) && originalWidth > 0 && Number.isFinite(originalHeight) && originalHeight > 0 ? { originalWidth, originalHeight } : {})
-		});
+		};
+		entries.push(binary && size > 48 * 1024 ? [metadata, VSBuffer.wrap(bytes)] : { ...metadata, content: bytes.toString('base64') });
 	}
 	return entries;
 }
@@ -17190,8 +17470,26 @@ function isProbablyImageBuffer(buffer: Buffer, mime: string): boolean {
 	return !!getImageSize(buffer);
 }
 
-function getDefaultArchivePath(path: string, extension: 'zip' | 'tar.gz'): string {
-	return `${path}.${extension}`;
+function buildRemoteCompressCommand(path: string, archive: string): string {
+	const parent = getRemoteParentPath(archive);
+	const directory = getRemoteParentPath(path);
+	const name = getTransferName(path);
+	if (!/\.zip$/i.test(archive)) {
+		return `${buildPortablePosixMkdir(parent)} && tar -czf ${quotePortablePosixOperand(archive)} -C ${quotePosixShellArg(directory)} -- ${quotePosixShellArg(name)}`;
+	}
+	const temporary = joinRemotePath(parent, `.turbofile-${randomUUID()}.zip`);
+	if (looksLikeWindowsPath(path)) {
+		return buildPowerShellCommand(withPowerShellDefaults([
+			`$dst=${quotePowerShellLiteral(archive)}`,
+			`$tmp=${quotePowerShellLiteral(temporary)}`,
+			'[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst)) | Out-Null',
+			`try { tar.exe --options hdrcharset=UTF-8 -a -cf $tmp -C ${quotePowerShellLiteral(dirname(path))} -- ${quotePowerShellLiteral('./' + name)}`,
+			'if ($LASTEXITCODE -ne 0) { throw "ZIP creation failed" }',
+			'if ([IO.File]::Exists($dst)) { [IO.File]::Replace($tmp,$dst,[System.Management.Automation.Language.NullString]::Value) } else { [IO.File]::Move($tmp,$dst) }',
+			'} finally { [IO.File]::Delete($tmp) }'
+		].join('; ')));
+	}
+	return buildTurboFileRemoteZipCommand(directory, name, archive, temporary);
 }
 
 function getDefaultExtractDirectory(path: string): string {

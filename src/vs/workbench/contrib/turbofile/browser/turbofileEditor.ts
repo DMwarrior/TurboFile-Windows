@@ -5,13 +5,13 @@
 
 import './media/turbofile.css';
 import { DataTransfers } from '../../../../base/browser/dnd.js';
-import { $, clearNode, Dimension, getWindow, IDomPosition } from '../../../../base/browser/dom.js';
+import { $, clearNode, Dimension, getWindow, IDomPosition, isHTMLElement } from '../../../../base/browser/dom.js';
 import { StandardMouseEvent } from '../../../../base/browser/mouseEvent.js';
 import { ActionViewItem } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
 import { getDefaultHoverDelegate } from '../../../../base/browser/ui/hover/hoverDelegateFactory.js';
 import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { decodeBase64, encodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
-import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { RunOnceScheduler, timeout } from '../../../../base/common/async.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
@@ -28,10 +28,11 @@ import { localize } from '../../../../nls.js';
 import { getIconClasses } from '../../../../editor/common/services/getIconClasses.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
-import { ITurboFileFileEntry, ITurboFileImageBatchEntry, ITurboFileImageResourceOptions, ITurboFileReadImageOptions, ITurboFileRemoteCapabilities, ITurboFileSshConnectionOptions, ITurboFileSshService, ITurboFileTransferAttempt, ITurboFileTransferEndpoint, ITurboFileTransferProgressEvent, ITurboFileTransferResult, ITurboFileTrashDevice, ITurboFileTrashItem, ITurboFileTrashOperationResult, ITurboFileWindowsDragItem, TurboFileFileType, TurboFileTransferDependency } from '../../../../platform/turbofile/common/turbofile.js';
+import { ITurboFileFileEntry, ITurboFileImageBatchEntry, ITurboFileImageResourceOptions, ITurboFileReadImageOptions, ITurboFileRemoteCapabilities, ITurboFileSshConnectionOptions, ITurboFileSshService, ITurboFileTransferAttempt, ITurboFileTransferEndpoint, ITurboFileTransferProgressEvent, ITurboFileTransferResult, ITurboFileTrashDevice, ITurboFileTrashItem, ITurboFileTrashOperationResult, ITurboFileWindowsClipboardFilesResult, ITurboFileWindowsDragItem, TurboFileFileType, TurboFileTransferDependency, unpackTurboFileImageBatchPacket } from '../../../../platform/turbofile/common/turbofile.js';
 import { ITurboFileJournalService } from '../../../../platform/turbofile/common/turbofileJournal.js';
 import { withTurboFileTimeout } from '../../../../platform/turbofile/common/turbofileTimeout.js';
 import { resolveTransferPlan } from '../../../../platform/turbofile/common/turbofileTransferPlan.js';
+import { getTurboFilePathProtocol } from '../../../../platform/turbofile/common/turbofileRemoteHome.js';
 import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
 import { createFileSystemProviderError, FileChangeType, FileKind, FileSystemProviderCapabilities, FileSystemProviderErrorCode, FileType, IFileChange, IFileDeleteOptions, IFileOverwriteOptions, IFileService, IFileSystemProviderWithFileReadWriteCapability, IFileWriteOptions, IStat, IWatchOptions } from '../../../../platform/files/common/files.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
@@ -73,6 +74,8 @@ import { getTurboFileRecycleBinIcon } from './turbofileRecycleBinIcons.js';
 import { TURBOFILE_TERMINAL_ICON } from './turbofileTerminalIcon.js';
 import { turboFileWorkbenchBridge, TurboFileWorkbenchCommand, TurboFileWorkbenchPage } from './turbofileWorkbenchBridge.js';
 import { TurboFileDirectoryInflightTracker, TurboFileDirectoryLoadPurpose } from '../common/turbofileDirectoryInflight.js';
+import { showQuickLook } from './turbofileQuickLook.js';
+import { pickTurboFileName } from './turbofilePaneSearchPicker.js';
 import { TurboFileDirectoryPrefetchQueue } from '../common/turbofileDirectoryPrefetchQueue.js';
 import { createTurboFileCopyNames } from '../common/turbofileCopyName.js';
 import { getTurboFileDropEffect, getTurboFileRowDragEffectAllowed, resolveTurboFileDragOperation, shouldHandleTurboFilePaneDropAtPage, TurboFileDragOperation } from '../common/turbofileDragDrop.js';
@@ -80,13 +83,17 @@ import { createTurboFileNativeDragSession, dropTurboFileNativeDragSessionInterna
 import { applyTurboFileOptimisticTransfer, createTurboFilePostTransferRefreshPlan, createTurboFileTransferProgressSemanticKey } from '../common/turbofileTransferRefresh.js';
 import { getTurboFileImageGridPasteTargetSide } from '../common/turbofileImageGridClipboard.js';
 import { formatTurboFileImageDimensions } from '../common/turbofileImageDimensions.js';
-import { sortTurboFileImageGridItems, TurboFileImageGridSizeSortBasis, TurboFileImageGridSortKey } from '../common/turbofileImageGridSort.js';
+import { fillImageGridFileAttributes, imageGridSortNeedsFileAttributes, sortTurboFileImageGridItems, TurboFileImageGridSizeSortBasis, TurboFileImageGridSortKey } from '../common/turbofileImageGridSort.js';
 import { getTurboFileImageGridBaseCardWidth, getTurboFileImageGridCardSize, getTurboFileImageGridEffectiveColumns, ITurboFileImageGridCardSize } from '../common/turbofileImageGridSizing.js';
-import { createTurboFileImagePreviewReadOptions } from '../common/turbofileImagePreview.js';
+import { getTurboFileGridBatchSlots, getTurboFileGridParallelism, orderGridThumbnails, planTurboFileGridBatches, TurboFileGridLoadLimit } from '../common/turbofileImageGridBatch.js';
+import { TurboFileThumbnailWorker } from './turbofileThumbnailWorker.js';
+import { createTurboFileImagePreviewReadOptions, getTurboFilePixelInspectorOffset } from '../common/turbofileImagePreview.js';
 import { createTurboFileImageGridResourceOptions, createTurboFileImagePreviewResourceOptions } from '../common/turbofileImageResource.js';
 import { isTurboFileListingReadyForSort, sortTurboFileItems, turboFileSortNeedsAttributes, TurboFileSortDirection, TurboFileSortKey } from '../common/turbofileFileSort.js';
 import { getTurboFileTitlebarUpdateActionKind, getTurboFileUpdateDownloadPercent, TurboFileTitlebarUpdateActionKind } from '../common/turbofileTitlebar.js';
-import { getTurboFileReleaseHistory, summarizeTurboFileReleaseNotes, turboFileReleaseNotes } from '../common/turbofileReleaseNotes.js';
+import { summarizeTurboFileReleaseNotes, turboFileReleaseNotes } from '../common/turbofileReleaseNotes.js';
+import { showTurboFileReleaseDialog, showTurboFileShortcutGuide } from './turbofileReleaseDialog.js';
+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { aggregateTurboFileTransferProgress, chooseDisplayTransferSpeed, createTurboFileTransferSizePolicy, isTurboFileTransferProgressQuiet, resolveTurboFileVisibleTotalBytes, shouldStartTransferTiming, trimTurboFileTaskHistory, TurboFileTransferMetricsDisplay, TURBOFILE_TRANSFER_LIVE_TICK_INTERVAL_MS } from '../common/turbofileTransferDisplay.js';
 import { getTurboFileTransferProgressView, TurboFileTransferSpeedHistory } from '../common/turbofileTransferProgressView.js';
 import { TurboFileTransferProgressDialog } from './turbofileTransferProgressDialog.js';
@@ -222,10 +229,18 @@ type TurboFileImagePreviewSamplingMode = 'smooth' | 'lossless';
 type TurboFileImageGridDisplayMode = 'page' | 'pane';
 type TurboFileTransferConflictPolicy = 'ask' | 'overwrite' | 'skip' | 'keepBoth';
 
-interface TurboFileImageGridState {
+interface TurboFilePreviewView {
+	previewZoom: number;
+	previewPanX: number;
+	previewPanY: number;
+	previewFitPending: boolean;
+	previewFitToWindow: boolean;
+}
+
+interface TurboFileImageGridState extends TurboFilePreviewView {
 	readonly side: 'left' | 'right';
 	readonly path: string;
-	readonly displayMode: TurboFileImageGridDisplayMode;
+	displayMode: TurboFileImageGridDisplayMode;
 	readonly trashContext?: {
 		readonly browseItem?: ITurboFileTrashItem;
 		readonly windowsPath: boolean;
@@ -238,12 +253,17 @@ interface TurboFileImageGridState {
 	thumbnailScale: number;
 	sortKey: TurboFileImageGridSortKey;
 	sortDescending: boolean;
+	sortAttributesLoading?: boolean;
 	previewVisible: boolean;
 	previewOrigin: 'file-list' | 'grid';
-	previewZoom: number;
-	previewPanX: number;
-	previewPanY: number;
-	previewFitPending: boolean;
+	previewInPane: boolean;
+	previewOverlay?: HTMLElement;
+	previewRender?: TurboFileImagePreviewRender;
+	previewAnalysis?: TurboFileImagePreviewAnalysis;
+	previewResizeObserver?: ResizeObserver;
+	previewPrefetchTimer?: ReturnType<typeof setTimeout>;
+	previewRequestSeq: number;
+	previewRenderSeq: number;
 	previewPendingIndex?: number;
 	previewPendingRequestSeq?: number;
 	previewSamplingMode: TurboFileImagePreviewSamplingMode;
@@ -255,6 +275,10 @@ interface TurboFileImageGridState {
 	scrollTop: number;
 	viewportHeight: number;
 	thumbnailLoadToken: number;
+	thumbnailLoadRange?: TurboFileImageGridRange;
+	readonly thumbnailLoadLimit: TurboFileGridLoadLimit;
+	readonly thumbnailWorker: TurboFileThumbnailWorker;
+	readonly visibleCards: Map<TurboFileImageGridImage, { preview: HTMLElement; dimensions?: HTMLElement }>;
 	renderedRange?: { startIndex: number; endIndex: number; columns: number; total: number };
 	layoutMetrics?: TurboFileImageGridLayoutMetrics;
 	bodyWidthCache?: number;
@@ -322,6 +346,7 @@ interface TurboFileImagePreviewRender {
 	canvas: HTMLCanvasElement;
 	context: CanvasRenderingContext2D;
 	image?: HTMLImageElement;
+	refreshPixelInspector?: () => void;
 	width: number;
 	height: number;
 	ready: boolean;
@@ -361,7 +386,7 @@ interface TurboFileSyncPreviewState {
 }
 
 interface TurboFileDialogState {
-	readonly kind: 'confirm' | 'prompt' | 'info' | 'releaseNotes';
+	readonly kind: 'confirm' | 'prompt' | 'info';
 	readonly title: string;
 	readonly message: string;
 	readonly detail?: string;
@@ -398,7 +423,7 @@ interface TurboFileInternalTransferClipboard {
 	readonly sourceDevice: TurboFileDevice;
 	readonly sourcePath: string;
 	readonly items: TurboFileFileItem[];
-	readonly createdAt: number;
+	readonly marker: Promise<string | undefined>;
 }
 
 interface TurboFileInlineRenameState {
@@ -592,12 +617,13 @@ const TURBOFILE_UI_FONT_FAMILIES = [
 	['Arial, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif', 'Arial']
 ] as const;
 const TURBOFILE_BROWSER_FONT_FAMILIES = TURBOFILE_UI_FONT_FAMILIES;
-type TurboFileBootstrapIcon = 'archive' | 'arrow-clockwise' | 'arrow-up-circle' | 'clock' | 'cloud-upload-fill' | 'eye' | 'file-earmark' | 'file-earmark-zip' | 'files' | 'folder-check' | 'folder-fill' | 'folder-plus' | 'geo-alt-fill' | 'grid-3x3-gap' | 'hdd-network-fill' | 'lightning-charge-fill' | 'pencil-square' | 'scissors' | 'search' | 'terminal' | 'trash';
+type TurboFileBootstrapIcon = 'archive' | 'arrow-clockwise' | 'arrow-up-circle' | 'clock' | 'cloud-upload-fill' | 'eye' | 'file-earmark' | 'file-earmark-zip' | 'files' | 'folder-check' | 'folder-fill' | 'folder-plus' | 'geo-alt-fill' | 'grid-3x3-gap' | 'hdd-network-fill' | 'lightning-charge-fill' | 'pencil-square' | 'scissors' | 'search' | 'sort' | 'terminal';
 type TurboFileIconColor = 'primary' | 'success' | 'warning' | 'info' | 'danger' | 'secondary';
-type TurboFileToolbarAction = 'sort' | 'refresh' | 'search' | 'delete' | 'copy-path' | 'images' | 'image-pane' | 'maximize' | 'terminal';
+type TurboFileToolbarAction = 'sort' | 'refresh' | 'search' | 'copy-path' | 'images' | 'image-pane' | 'maximize' | 'terminal';
 type TurboFileAppearanceIcon = 'moon' | 'sun' | 'system';
 interface TurboFileIconPath {
 	readonly d: string;
+	readonly outline?: boolean;
 	readonly fillRule?: 'evenodd';
 }
 const PANE_SORT_OPTIONS: readonly { readonly key: TurboFileSortKey; readonly label: string }[] = [
@@ -647,19 +673,14 @@ const IMAGE_PREVIEW_WHEEL_DIVISOR = 10;
 const IMAGE_PREVIEW_WHEEL_DELTA_LIMIT = 5;
 const IMAGE_PREVIEW_ZOOM_RATIO = 0.1;
 const IMAGE_GRID_THUMB_QUALITY = 72;
-const IMAGE_GRID_LOCAL_PARALLEL_LIMIT = 16;
 const IMAGE_GRID_REMOTE_PARALLEL_LIMIT = 8;
 const IMAGE_GRID_REMOTE_WINDOWS_PARALLEL_LIMIT = 6;
-// The visible page is split into small chunks that are fetched in parallel (each chunk is one SSH
-// exec). Running several at once lets the remote device downscale multiple images on different cores
-// simultaneously instead of one sequential queue — the main reason large-image pages were slow.
-// Concurrency stays under the SSH MaxSessions ceiling so channels are never exhausted.
-const IMAGE_GRID_BATCH_CHUNK_COUNT = 8;
-const IMAGE_GRID_BATCH_CONCURRENCY = 5;
 // If a batched thumbnail comes back larger than this, the remote did not downscale it (no image tool;
 // it streamed the raw original), so the client downscales it before showing — keeps tool-less boards
 // (e.g. uncompressed .bmp) fast and low-memory. Smaller payloads render via a native <img> directly.
 const IMAGE_GRID_CLIENT_DOWNSCALE_BYTES = 320 * 1024;
+// Small encoded thumbnails can go straight to Chromium without a second decode and Blob URL.
+const IMAGE_GRID_INLINE_BASE64_LIMIT = 64 * 1024;
 // Preview reads the true original (cat, no SFTP/tool) up to this size; larger originals are decoded
 // to a display-sized JPEG remotely instead, so a huge file never spikes client memory or fails to
 // decode in the <img>.
@@ -684,130 +705,130 @@ const TURBOFILE_APPEARANCE_LIGHT_THEME_LABEL = 'TurboFile Light';
 const TURBOFILE_LIGHT_THEME_ID = ThemeSettingDefaults.COLOR_THEME_LIGHT;
 const TURBOFILE_LIGHT_THEME_CLASS_ID = 'vs turbofile-light-2026';
 const TURBOFILE_LIGHT_THEME_COLORS = {
-	'focusBorder': '#042AFF',
-	'foreground': '#111111',
-	'descriptionForeground': '#6B7280',
-	'disabledForeground': '#9E9E9E',
-	'errorForeground': '#ef4444',
-	'selection.background': '#DDE6FF',
-	'icon.foreground': '#6B7280',
-	'activityBar.background': '#ffffff',
-	'activityBar.foreground': '#111111',
-	'activityBar.inactiveForeground': '#6B7280',
-	'activityBar.activeBorder': '#042AFF',
-	'activityBar.activeBackground': '#F3F3F3',
-	'activityBar.border': '#E5E7EB',
-	'activityBarBadge.background': '#042AFF',
+	'focusBorder': '#1D6978',
+	'foreground': '#1B1C22',
+	'descriptionForeground': '#5B5F6D',
+	'disabledForeground': '#8E92A0',
+	'errorForeground': '#C42B1C',
+	'selection.background': '#1D697826',
+	'icon.foreground': '#5B5F6D',
+	'activityBar.background': '#F3F3F3',
+	'activityBar.foreground': '#1D6978',
+	'activityBar.inactiveForeground': '#5B5F6D',
+	'activityBar.activeBorder': '#1D6978',
+	'activityBar.activeBackground': '#0000000F',
+	'activityBar.border': '#00000013',
+	'activityBarBadge.background': '#1D6978',
 	'activityBarBadge.foreground': '#ffffff',
-	'sideBar.background': '#ffffff',
-	'sideBar.foreground': '#111111',
-	'sideBar.border': '#E5E7EB',
-	'sideBarTitle.foreground': '#111111',
+	'sideBar.background': '#F3F3F3',
+	'sideBar.foreground': '#1B1C22',
+	'sideBar.border': '#00000013',
+	'sideBarTitle.foreground': '#1B1C22',
 	'sideBarSectionHeader.background': '#F3F3F3',
-	'sideBarSectionHeader.foreground': '#111111',
-	'sideBarSectionHeader.border': '#E5E7EB',
-	'editor.background': '#ffffff',
-	'editor.foreground': '#111111',
-	'editorLineNumber.foreground': '#9E9E9E',
-	'editorLineNumber.activeForeground': '#042AFF',
-	'editorCursor.foreground': '#111111',
-	'editor.selectionBackground': '#DDE6FF',
-	'editor.inactiveSelectionBackground': '#EDF2FF',
-	'editorIndentGuide.background1': '#E5E7EB',
-	'editorIndentGuide.activeBackground1': '#9E9E9E',
-	'editor.findMatchBackground': '#E1FF25',
-	'editor.findMatchHighlightBackground': '#E1FF2580',
+	'sideBarSectionHeader.foreground': '#1B1C22',
+	'sideBarSectionHeader.border': '#00000013',
+	'editor.background': '#F9F9F9',
+	'editor.foreground': '#1B1C22',
+	'editorLineNumber.foreground': '#8E92A0',
+	'editorLineNumber.activeForeground': '#1D6978',
+	'editorCursor.foreground': '#1B1C22',
+	'editor.selectionBackground': '#1D697826',
+	'editor.inactiveSelectionBackground': '#1D697826',
+	'editorIndentGuide.background1': '#00000013',
+	'editorIndentGuide.activeBackground1': '#8E92A0',
+	'editor.findMatchBackground': '#F0A01E66',
+	'editor.findMatchHighlightBackground': '#F0A01E33',
 	'editorGroupHeader.tabsBackground': '#F3F3F3',
-	'editorGroupHeader.tabsBorder': '#E5E7EB',
-	'editorGroup.border': '#E5E7EB',
-	'tab.activeBackground': '#ffffff',
-	'tab.activeForeground': '#111111',
-	'tab.activeBorder': '#042AFF',
+	'editorGroupHeader.tabsBorder': '#00000013',
+	'editorGroup.border': '#00000013',
+	'tab.activeBackground': '#F9F9F9',
+	'tab.activeForeground': '#1B1C22',
+	'tab.activeBorder': '#1D6978',
 	'tab.inactiveBackground': '#F3F3F3',
-	'tab.inactiveForeground': '#6B7280',
-	'tab.border': '#E5E7EB',
-	'panel.background': '#ffffff',
-	'panel.border': '#E5E7EB',
-	'panelTitle.activeForeground': '#111111',
-	'panelTitle.inactiveForeground': '#6B7280',
-	'statusBar.background': '#111F68',
-	'statusBar.foreground': '#ffffff',
-	'statusBar.border': '#0B164B',
-	'statusBar.noFolderBackground': '#111F68',
-	'titleBar.activeBackground': '#ffffff',
-	'titleBar.activeForeground': '#111111',
-	'titleBar.inactiveBackground': '#ffffff',
-	'titleBar.inactiveForeground': '#6B7280',
-	'titleBar.border': '#E5E7EB',
-	'list.activeSelectionBackground': '#EDF2FF',
-	'list.activeSelectionForeground': '#111111',
-	'list.inactiveSelectionBackground': '#F3F3F3',
-	'list.inactiveSelectionForeground': '#111111',
-	'list.hoverBackground': '#F3F3F3',
-	'list.focusBackground': '#EDF2FF',
-	'list.focusOutline': '#042AFF',
-	'list.highlightForeground': '#042AFF',
-	'input.background': '#ffffff',
-	'input.foreground': '#111111',
-	'input.border': '#E5E7EB',
-	'input.placeholderForeground': '#9E9E9E',
-	'dropdown.background': '#ffffff',
-	'dropdown.foreground': '#111111',
-	'dropdown.border': '#E5E7EB',
-	'inputOption.activeBackground': '#EDF2FF',
-	'inputOption.activeBorder': '#042AFF',
-	'inputOption.activeForeground': '#042AFF',
-	'button.background': '#042AFF',
+	'tab.inactiveForeground': '#5B5F6D',
+	'tab.border': '#00000013',
+	'panel.background': '#F9F9F9',
+	'panel.border': '#00000013',
+	'panelTitle.activeForeground': '#1B1C22',
+	'panelTitle.inactiveForeground': '#5B5F6D',
+	'statusBar.background': '#F3F3F3',
+	'statusBar.foreground': '#5B5F6D',
+	'statusBar.border': '#00000013',
+	'statusBar.noFolderBackground': '#F3F3F3',
+	'titleBar.activeBackground': '#F3F3F3',
+	'titleBar.activeForeground': '#1B1C22',
+	'titleBar.inactiveBackground': '#F3F3F3',
+	'titleBar.inactiveForeground': '#5B5F6D',
+	'titleBar.border': '#00000013',
+	'list.activeSelectionBackground': '#1D697826',
+	'list.activeSelectionForeground': '#1B1C22',
+	'list.inactiveSelectionBackground': '#0000000F',
+	'list.inactiveSelectionForeground': '#1B1C22',
+	'list.hoverBackground': '#0000000A',
+	'list.focusBackground': '#1D697826',
+	'list.focusOutline': '#1D6978',
+	'list.highlightForeground': '#1D6978',
+	'input.background': '#FDFDFD',
+	'input.foreground': '#1B1C22',
+	'input.border': '#00000024',
+	'input.placeholderForeground': '#8E92A0',
+	'dropdown.background': '#FDFDFD',
+	'dropdown.foreground': '#1B1C22',
+	'dropdown.border': '#00000024',
+	'inputOption.activeBackground': '#1D697826',
+	'inputOption.activeBorder': '#1D6978',
+	'inputOption.activeForeground': '#1D6978',
+	'button.background': '#1D6978',
 	'button.foreground': '#ffffff',
-	'button.hoverBackground': '#111F68',
-	'button.secondaryBackground': '#ffffff',
-	'button.secondaryForeground': '#111111',
-	'button.secondaryHoverBackground': '#F3F3F3',
-	'badge.background': '#EDF2FF',
-	'badge.foreground': '#042AFF',
-	'progressBar.background': '#22C55E',
-	'breadcrumb.background': '#ffffff',
-	'breadcrumb.foreground': '#6B7280',
-	'breadcrumb.focusForeground': '#042AFF',
-	'breadcrumb.activeSelectionForeground': '#042AFF',
+	'button.hoverBackground': '#347886',
+	'button.secondaryBackground': '#FDFDFD',
+	'button.secondaryForeground': '#1B1C22',
+	'button.secondaryHoverBackground': '#0000000A',
+	'badge.background': '#1D697826',
+	'badge.foreground': '#1D6978',
+	'progressBar.background': '#0B8273',
+	'breadcrumb.background': '#F9F9F9',
+	'breadcrumb.foreground': '#5B5F6D',
+	'breadcrumb.focusForeground': '#1D6978',
+	'breadcrumb.activeSelectionForeground': '#1D6978',
 	'scrollbar.shadow': '#00000000',
-	'scrollbarSlider.background': '#D1D5DB80',
-	'scrollbarSlider.hoverBackground': '#9E9E9E80',
-	'scrollbarSlider.activeBackground': '#6B728080',
-	'menu.background': '#ffffff',
-	'menu.foreground': '#111111',
-	'menu.selectionBackground': '#EDF2FF',
-	'menu.selectionForeground': '#111111',
-	'menu.border': '#E5E7EB',
-	'quickInput.background': '#ffffff',
-	'quickInput.foreground': '#111111',
-	'quickInputList.focusBackground': '#EDF2FF',
-	'editorWidget.background': '#ffffff',
-	'editorWidget.foreground': '#111111',
-	'editorWidget.border': '#E5E7EB',
-	'widget.shadow': '#111F6814',
-	'textLink.foreground': '#042AFF',
-	'textLink.activeForeground': '#111111',
-	'toolbar.hoverBackground': '#F3F3F3',
-	'toolbar.activeBackground': '#EDF2FF',
-	'notifications.background': '#ffffff',
-	'notifications.foreground': '#111111',
-	'notifications.border': '#E5E7EB',
-	'terminal.background': '#ffffff',
-	'terminal.foreground': '#111111',
-	'gitDecoration.addedResourceForeground': '#22C55E',
-	'gitDecoration.modifiedResourceForeground': '#042AFF',
-	'gitDecoration.deletedResourceForeground': '#FF64DA',
-	'editorGutter.addedBackground': '#22C55E',
-	'editorGutter.modifiedBackground': '#042AFF',
-	'editorGutter.deletedBackground': '#FF64DA',
-	'testing.iconPassed': '#22C55E',
-	'testing.iconFailed': '#ef4444',
-	'testing.iconQueued': '#042AFF',
-	'charts.blue': '#042AFF',
-	'charts.green': '#22C55E',
-	'charts.yellow': '#E1FF25',
-	'charts.purple': '#FF64DA'
+	'scrollbarSlider.background': '#00000038',
+	'scrollbarSlider.hoverBackground': '#00000061',
+	'scrollbarSlider.activeBackground': '#00000080',
+	'menu.background': '#FAFAFC',
+	'menu.foreground': '#1B1C22',
+	'menu.selectionBackground': '#0000000A',
+	'menu.selectionForeground': '#1B1C22',
+	'menu.border': '#00000013',
+	'quickInput.background': '#FAFAFC',
+	'quickInput.foreground': '#1B1C22',
+	'quickInputList.focusBackground': '#1D697826',
+	'editorWidget.background': '#FAFAFC',
+	'editorWidget.foreground': '#1B1C22',
+	'editorWidget.border': '#00000013',
+	'widget.shadow': '#00000014',
+	'textLink.foreground': '#1D6978',
+	'textLink.activeForeground': '#1B1C22',
+	'toolbar.hoverBackground': '#0000000A',
+	'toolbar.activeBackground': '#00000012',
+	'notifications.background': '#FAFAFC',
+	'notifications.foreground': '#1B1C22',
+	'notifications.border': '#00000013',
+	'terminal.background': '#F9F9F9',
+	'terminal.foreground': '#1B1C22',
+	'gitDecoration.addedResourceForeground': '#0B8273',
+	'gitDecoration.modifiedResourceForeground': '#1D6978',
+	'gitDecoration.deletedResourceForeground': '#C42B1C',
+	'editorGutter.addedBackground': '#0B8273',
+	'editorGutter.modifiedBackground': '#1D6978',
+	'editorGutter.deletedBackground': '#C42B1C',
+	'testing.iconPassed': '#0B8273',
+	'testing.iconFailed': '#C42B1C',
+	'testing.iconQueued': '#1D6978',
+	'charts.blue': '#0A8BBD',
+	'charts.green': '#1F9D55',
+	'charts.yellow': '#C27A00',
+	'charts.purple': '#6A52EC'
 } as const;
 
 export class TurboFileEditor extends EditorPane {
@@ -856,17 +877,12 @@ export class TurboFileEditor extends EditorPane {
 	// both janked scrolling and made the grid's scrollHeight momentarily collapse (the browser then
 	// clamped scrollTop, producing the post-scroll "jump/jitter"). The body width only changes on
 	// window/pane resize, so cache it and invalidate on layout() and full image-page renders.
-	private imageGridPreviewRequestSeq = 0;
-	private imageGridPreviewPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
 	private imageGridCtrlWheelDeltaRemainder = 0;
-	private imagePreviewAnalysis: TurboFileImagePreviewAnalysis | undefined;
-	private imagePreviewRender: TurboFileImagePreviewRender | undefined;
-	private imagePreviewRenderSeq = 0;
-	private imagePreviewResizeObserver: ResizeObserver | undefined;
 	private readonly imageReadCache = new Map<string, TurboFileCachedImageReadResult>();
 	private readonly fileListScrollRaf: Record<'left' | 'right', number> = { left: 0, right: 0 };
 	private readonly fileListRestoreRaf: Record<'left' | 'right', number> = { left: 0, right: 0 };
 	private readonly fileListRenderedRange: Record<'left' | 'right', { startIndex: number; endIndex: number; total: number } | undefined> = { left: undefined, right: undefined };
+	private fileListRowHeight = FILE_LIST_ROW_HEIGHT;
 	// Lazy size/date enrichment of names-only listings: serialize per side and remember if more
 	// rows scrolled into view while a batch was in flight so they get picked up right after.
 	private readonly attrsEnrichInFlight: Record<'left' | 'right', boolean> = { left: false, right: false };
@@ -915,6 +931,7 @@ export class TurboFileEditor extends EditorPane {
 	private internalTransferClipboard: TurboFileInternalTransferClipboard | undefined;
 	private inlineRename: TurboFileInlineRenameState | undefined;
 	private readonly windowsClipboardPasteInFlight = new Set<string>();
+	private readonly pendingClipboardReads = new Set<'left' | 'right'>();
 	private availableWindowsDriveRoots: string[] = [];
 	private resolvedWindowsDesktopPath: string | undefined;
 	private statusMessage = '极速传已启动：双栏浏览、设备管理、传输、预览和终端入口已接入。';
@@ -924,7 +941,10 @@ export class TurboFileEditor extends EditorPane {
 	private hasEditorGroupClassReference = false;
 	private currentInput: TurboFileEditorInput | undefined;
 	private isEditorVisible = false;
+	private readonly quickLook = this._register(new MutableDisposable<IDisposable>());
+	private readonly cancelPaneSearch = this._register(new Emitter<void>());
 	private aboutDialogElement: HTMLElement | undefined;
+	private readonly readerDialog = this._register(new MutableDisposable<IDisposable>());
 	private remoteDocumentLabelFormatterRegistered = false;
 	private preparingTransferPairKey: string | undefined;
 	private preparedTransferPairKey: string | undefined;
@@ -974,6 +994,7 @@ export class TurboFileEditor extends EditorPane {
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
 		@IUpdateService private readonly updateService: IUpdateService,
 		@IProductService private readonly productService: IProductService,
+		@IOpenerService private readonly openerService: IOpenerService,
 		@ILabelService private readonly labelService: ILabelService
 	) {
 		super((new.target as typeof TurboFileEditor).ID, group, telemetryService, workbenchThemeService, storageService);
@@ -1148,6 +1169,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 		this.currentInput = input;
 		if (isPageSwitch) {
+			this.quickLook.clear();
 			if (!this.restorePaneSelectionForPage(input.instanceId)) {
 				this.resetPaneSelectionToDefault();
 			}
@@ -1194,6 +1216,10 @@ export class TurboFileEditor extends EditorPane {
 	override setVisible(visible: boolean): void {
 		super.setVisible(visible);
 		this.isEditorVisible = visible;
+		if (!visible) {
+			this.quickLook.clear();
+			this.cancelPaneSearch.fire();
+		}
 		this.deviceMonitorView?.refresh();
 		this.syncGlobalEditorVisibility();
 		if (visible) {
@@ -1203,6 +1229,7 @@ export class TurboFileEditor extends EditorPane {
 			this.ensureTitlebarChrome();
 			this.prewarmCurrentTransferPair(true);
 		} else {
+			this.readerDialog.clear();
 			this.clearCurrentFileDragState();
 			this.preparedTransferPairScheduler.cancel();
 			this.finishDeviceOrderDrag();
@@ -1220,6 +1247,8 @@ export class TurboFileEditor extends EditorPane {
 
 	override dispose(): void {
 		this.isEditorVisible = false;
+		this.quickLook.clear();
+		this.cancelPaneSearch.fire();
 		this.finishDeviceOrderDrag();
 		const hasVisibleTurboFileEditor = this.syncGlobalEditorVisibility();
 		if (!hasVisibleTurboFileEditor) {
@@ -1250,9 +1279,6 @@ export class TurboFileEditor extends EditorPane {
 		this.clearImageGridScrollTimer();
 		this.clearImageGridScrollRaf();
 		this.clearImageGridThumbnailQueue();
-		this.clearImageGridPreviewPrefetchTimer();
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
 		super.dispose();
 	}
 
@@ -1275,6 +1301,8 @@ export class TurboFileEditor extends EditorPane {
 
 		this.pendingRenderAfterDeviceSelectClose = false;
 		const focusedElement = getWindow(this.container).document.activeElement;
+		const focusedListSide = focusedElement instanceof HTMLElement && focusedElement.classList.contains('turbofile-file-list')
+			? this.getPaneSideFromElement(focusedElement) : undefined;
 		const retainedProgressFocus = focusedElement && this.transferProgressDialog.value?.element.contains(focusedElement)
 			? focusedElement as HTMLElement : undefined;
 		const retainedDeviceFormOverlay = this.isDeviceFormVisible
@@ -1304,7 +1332,7 @@ export class TurboFileEditor extends EditorPane {
 		this.deviceMonitorView?.refresh();
 
 		const previewState = this.getActiveImageGridPreviewState();
-		if (previewState) {
+		if (previewState && !previewState.previewInPane) {
 			this.setActiveImageGridState(previewState);
 			this.container.appendChild(this.renderImagePreviewOverlay(previewState));
 		}
@@ -1327,6 +1355,8 @@ export class TurboFileEditor extends EditorPane {
 		this.bindImageGridObserver();
 		if (!this.dialogState && retainedProgressFocus?.isConnected) {
 			retainedProgressFocus.focus({ preventScroll: true });
+		} else if (focusedListSide && !this.dialogState && !this.isDeviceFormVisible && !this.isTaskLogVisible && (!previewState || previewState.previewInPane) && !this.syncPreviewState && !this.transferProgressDialog.value) {
+			this.container.querySelector<HTMLElement>(`.turbofile-pane[data-turbofile-side="${focusedListSide}"] .turbofile-file-list`)?.focus({ preventScroll: true });
 		}
 	}
 
@@ -1419,6 +1449,7 @@ export class TurboFileEditor extends EditorPane {
 
 	private shouldInterceptExternalFileDrop(event: DragEvent): boolean {
 		return this.isEditorVisible
+			&& !this.readerDialog.value
 			&& (this.activePage === 'transfer' || this.activePage === 'images')
 			&& !this.dialogState && !this.isDeviceFormVisible && !this.isTaskLogVisible
 			&& !this.transferProgressDialog.value?.element.contains(event.target as Node)
@@ -1472,7 +1503,7 @@ export class TurboFileEditor extends EditorPane {
 	private getExternalDropSideFromEvent(event: DragEvent): 'left' | 'right' {
 		const bySide = this.getPaneSideFromElement(event.target instanceof HTMLElement ? event.target : undefined);
 		if (bySide) {
-			this.activeFilePaneSide = bySide;
+			this.setActiveFilePaneSide(bySide);
 			return bySide;
 		}
 		const x = event.clientX;
@@ -1480,7 +1511,7 @@ export class TurboFileEditor extends EditorPane {
 		if (rightPane) {
 			const rect = rightPane.getBoundingClientRect();
 			if (rect.width > 0 && x >= rect.left) {
-				this.activeFilePaneSide = 'right';
+				this.setActiveFilePaneSide('right');
 				return 'right';
 			}
 		}
@@ -1488,7 +1519,7 @@ export class TurboFileEditor extends EditorPane {
 		if (leftPane) {
 			const rect = leftPane.getBoundingClientRect();
 			if (rect.width > 0 && x <= rect.right) {
-				this.activeFilePaneSide = 'left';
+				this.setActiveFilePaneSide('left');
 				return 'left';
 			}
 		}
@@ -1509,6 +1540,11 @@ export class TurboFileEditor extends EditorPane {
 			if (this.transferProgressDialog.value.element.contains(event.target as Node)) {
 				return;
 			}
+		}
+
+		if (event.key === ' ' && !event.isComposing && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+			&& this.handleQuickLookShortcut(event)) {
+			return;
 		}
 
 		if (this.handleImageGridKeyboardShortcut(event)) {
@@ -1532,6 +1568,93 @@ export class TurboFileEditor extends EditorPane {
 		void this.deleteSelected(side);
 	}
 
+	private handleQuickLookShortcut(event: KeyboardEvent): boolean {
+		if (this.dialogState || this.syncPreviewState || this.isTaskLogVisible || this.isDeviceFormVisible || this.transferProgressDialog.value || !this.container) {
+			return false;
+		}
+		const target = isHTMLElement(event.target) ? event.target : undefined;
+		const list = target?.closest<HTMLElement>('.turbofile-file-list');
+		const gridBody = target?.closest<HTMLElement>('.turbofile-image-page-body');
+		const unfocused = target === this.container.ownerDocument.body || target === this.container.ownerDocument.documentElement;
+		if ((!list && !gridBody && !unfocused) || this.isEditableKeyboardTarget(target ?? null) || target?.closest('.turbofile-inline-rename')) {
+			return false;
+		}
+		const side = this.getPaneSideFromElement(target) ?? (this.activePage === 'images' ? this.imageGridState?.side : this.maximizedPane ?? this.activeFilePaneSide);
+		if (!side || (this.activePage !== 'transfer' && this.activePage !== 'images')) {
+			return false;
+		}
+		const grid = this.activePage === 'images' ? this.imageGridState : this.paneImageGridStates[side];
+		const pane = this.paneStates[side];
+		const device = this.getPaneDevice(side);
+		if (!device || isTurboFileTrashRootView(pane.trashMode) || grid?.previewVisible || (grid && !this.isImageGridSurfaceActive(grid))) {
+			return false;
+		}
+		const card = target?.closest<HTMLElement>('.turbofile-image-page-card');
+		if (grid && card && !event.repeat) {
+			const index = Number(card.dataset.imageIndex);
+			if (index !== grid.selectedIndex && grid.images[index]) {
+				this.setActiveImageGridState(grid);
+				this.selectImageGridItem(index);
+			}
+		}
+		const first = grid ? grid.images[grid.selectedIndex]?.item : this.getSelectedItem(side);
+		if (!first?.path || first.parent) {
+			return false;
+		}
+		event.preventDefault();
+		event.stopPropagation();
+		if (event.repeat || this.quickLook.value) {
+			return true;
+		}
+		let selected = first;
+		const move = (step: number) => {
+			if (grid) {
+				const index = grid.selectedIndex + step;
+				const next = grid.images[index]?.item;
+				if (!next) { return undefined; }
+				this.setActiveImageGridState(grid);
+				this.selectImageGridItem(index);
+				const body = this.getImageGridBodyElement(grid);
+				if (body) {
+					const height = this.getImageGridRowHeight(grid) + IMAGE_GRID_CARD_GAP;
+					const top = Math.floor(index / this.getImageGridEffectiveColumns(grid)) * height;
+					body.scrollTop = Math.max(top + height - body.clientHeight, Math.min(top, body.scrollTop));
+				}
+				selected = next;
+				return next;
+			}
+			const items = this.getVisibleFileItems(pane);
+			const index = items.findIndex(item => item.path === selected.path);
+			const next = items[index + step];
+			if (index < 0 || !next?.path || next.parent) { return undefined; }
+			this.selectItem(side, next, undefined, false);
+			const body = this.getPaneFileListElement(side);
+			if (body) {
+				const height = this.getFileListRowHeight(pane);
+				const top = (index + step) * height;
+				body.scrollTop = Math.max(top + height - body.clientHeight, Math.min(top, body.scrollTop));
+				pane.scrollTop = body.scrollTop;
+				this.updateFileListVirtualSlice(side, body);
+			}
+			this.updateRenderedSelection(side);
+			selected = next;
+			return next;
+		};
+		this.quickLook.value = showQuickLook(this.container, this.sshService, first, this.shouldShowHiddenFiles(),
+			path => this.toTransferEndpoint(device, path), move, () => {
+				if (grid) {
+					this.setActiveImageGridState(grid);
+					this.openImageGridPreview(grid.selectedIndex);
+				} else {
+					void this.openItem(side, selected);
+				}
+			}, () => {
+				this.quickLook.clear();
+				(grid ? this.getImageGridBodyElement(grid) : this.getPaneFileListElement(side))?.focus({ preventScroll: true });
+			});
+		return true;
+	}
+
 	private handlePaneKeyboardShortcut(event: KeyboardEvent): boolean {
 		if (this.activePage !== 'transfer' || this.dialogState || this.getActiveImageGridPreviewState()?.previewVisible || this.isDeviceFormVisible || this.isTaskLogVisible) {
 			return false;
@@ -1541,7 +1664,8 @@ export class TurboFileEditor extends EditorPane {
 		}
 
 		const key = this.getClipboardShortcutKey(event);
-		if (key !== 'a' && key !== 'c' && key !== 'x' && key !== 'v') {
+		const find = key === 'f' && !event.shiftKey && !event.isComposing && !this.syncPreviewState;
+		if (!find && key !== 'a' && key !== 'c' && key !== 'x' && key !== 'v') {
 			return false;
 		}
 
@@ -1555,7 +1679,7 @@ export class TurboFileEditor extends EditorPane {
 			return false;
 		}
 
-		const side = this.getPaneSideFromElement(targetElement) ?? this.activeFilePaneSide;
+		const side = this.getPaneSideFromElement(targetElement) ?? (find ? this.maximizedPane : undefined) ?? this.activeFilePaneSide;
 		if (!side) {
 			return false;
 		}
@@ -1564,6 +1688,12 @@ export class TurboFileEditor extends EditorPane {
 		event.stopPropagation();
 		this.setActiveFilePaneSide(side);
 
+		if (find) {
+			if (!event.repeat) {
+				void this.searchInPane(side);
+			}
+			return true;
+		}
 		if (key === 'a') {
 			this.selectAllPaneItems(side);
 			return true;
@@ -1583,9 +1713,21 @@ export class TurboFileEditor extends EditorPane {
 		const focusedPaneState = targetSide && targetElement?.closest('.turbofile-pane-image-grid')
 			? this.paneImageGridStates[targetSide]
 			: undefined;
-		const state = this.getActiveImageGridPreviewState() ?? focusedPaneState ?? this.imageGridState;
+		const preview = this.getActiveImageGridPreviewState();
+		const state = preview && !preview.previewInPane ? preview
+			: targetSide ? focusedPaneState : preview ?? (this.imageGridState?.displayMode === 'page' ? this.imageGridState : undefined);
 		if (!state || !this.isImageGridSurfaceActive(state) || this.dialogState || this.isDeviceFormVisible || this.isTaskLogVisible) {
 			return false;
+		}
+
+		if (state.previewVisible && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+			&& (event.key === '0' || event.code === 'Numpad0') && !this.isEditableKeyboardTarget(event.target)) {
+			event.preventDefault();
+			event.stopPropagation();
+			if (!event.repeat) {
+				this.toggleImagePreviewFit(state);
+			}
+			return true;
 		}
 
 		// While the single-image preview is open, Left/Right always step between images. Handle it here
@@ -1619,6 +1761,14 @@ export class TurboFileEditor extends EditorPane {
 
 		if (!state.previewVisible && (event.ctrlKey || event.metaKey) && !event.altKey) {
 			const key = this.getClipboardShortcutKey(event);
+			if (key === 'f' && !event.shiftKey && !event.isComposing && !this.syncPreviewState) {
+				event.preventDefault();
+				event.stopPropagation();
+				if (!event.repeat) {
+					void this.searchInPane(state.side, state);
+				}
+				return true;
+			}
 			if (key === 'a') {
 				event.preventDefault();
 				this.selectAllImageGridItems(state);
@@ -1652,16 +1802,12 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private getActiveImageGridPreviewState(): TurboFileImageGridState | undefined {
-		const activeState = this.imageGridState;
-		if (activeState?.previewVisible && this.isImageGridSurfaceActive(activeState)) {
-			return activeState;
+		const current = this.imageGridState;
+		if (current?.previewVisible && !current.previewInPane && this.isImageGridSurfaceActive(current)) {
+			return current;
 		}
-		for (const state of Object.values(this.paneImageGridStates)) {
-			if (state?.previewVisible && this.isImageGridSurfaceActive(state)) {
-				return state;
-			}
-		}
-		return undefined;
+		const pane = this.paneImageGridStates[this.activeFilePaneSide];
+		return pane?.previewVisible && this.isImageGridSurfaceActive(pane) ? pane : undefined;
 	}
 
 	private getVisibleImageGridStates(): TurboFileImageGridState[] {
@@ -1683,10 +1829,15 @@ export class TurboFileEditor extends EditorPane {
 		if (!state) {
 			return;
 		}
+		this.clearImageGridPreviewPrefetchTimer(state);
+		this.clearImagePreviewRender(state);
+		state.previewOverlay = undefined;
 		state.paneDomDisposables?.dispose();
 		state.paneDomDisposables = undefined;
 		state.retainedPaneRoot = undefined;
 		this.releaseImageGridStateImages(state);
+		state.thumbnailWorker.dispose();
+		state.visibleCards.clear();
 		this.clearImageGridVisibleLoadTimer(state);
 		this.clearImageGridStateScrollRaf(state);
 		this.clearImageGridLoadedImageIndexes(state);
@@ -1735,7 +1886,7 @@ export class TurboFileEditor extends EditorPane {
 
 		const targetSide = this.getPaneSideFromElement(targetElement);
 		if (targetSide) {
-			this.activeFilePaneSide = targetSide;
+			this.setActiveFilePaneSide(targetSide);
 			return targetSide;
 		}
 
@@ -1775,6 +1926,9 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private setActiveFilePaneSide(side: 'left' | 'right'): void {
+		if (this.activeFilePaneSide === side) {
+			return;
+		}
 		this.activeFilePaneSide = side;
 		this.deviceMonitorView?.refresh();
 	}
@@ -1797,7 +1951,7 @@ export class TurboFileEditor extends EditorPane {
 	private getClipboardShortcutKey(event: KeyboardEvent): string {
 		const key = event.key.toLowerCase();
 		// IMEs can report Process/Unidentified while the physical shortcut key remains available.
-		if ((key === 'process' || key === 'unidentified' || key === '') && /^Key[ACXV]$/.test(event.code)) {
+		if ((key === 'process' || key === 'unidentified' || key === '') && /^Key[ACFXV]$/.test(event.code)) {
 			return event.code.slice(3).toLowerCase();
 		}
 		return key;
@@ -2274,7 +2428,7 @@ export class TurboFileEditor extends EditorPane {
 
 	private schedulePaneSplitImageGridReflow(loadVisibleImages = true): void {
 		this.paneSplitReflowShouldLoad ||= loadVisibleImages;
-		if (!this.container || this.paneSplitReflowRaf) {
+		if (!this.container || this.paneSplitReflowRaf || (!this.paneImageGridStates.left && !this.paneImageGridStates.right)) {
 			return;
 		}
 		this.paneSplitReflowRaf = getWindow(this.container).requestAnimationFrame(() => {
@@ -2389,7 +2543,7 @@ export class TurboFileEditor extends EditorPane {
 		const target = event.target instanceof HTMLElement ? event.target : undefined;
 		const targetSide = this.getPaneSideFromElement(target);
 		if (targetSide) {
-			this.activeFilePaneSide = targetSide;
+			this.setActiveFilePaneSide(targetSide);
 			return targetSide;
 		}
 		return this.activeFilePaneSide;
@@ -2797,6 +2951,7 @@ export class TurboFileEditor extends EditorPane {
 			]),
 			new SubmenuAction('turbofile.view.theme', localize('turbofile.theme', "主题"), this.getThemeMenuActions()),
 			new Separator(),
+			toAction({ id: 'turbofile.view.shortcuts', label: localize('turbofile.shortcuts', "快捷键说明"), enabled: true, run: () => this.showKeyboardShortcutGuide() }),
 			toAction({ id: 'turbofile.view.refresh', label: localize('turbofile.refreshCurrentPane', "刷新当前面板"), enabled: true, run: () => this.refreshPane(side, { force: true }) })
 		];
 	}
@@ -2896,7 +3051,7 @@ export class TurboFileEditor extends EditorPane {
 	private setImageGridSizeSortBasis(basis: TurboFileImageGridSizeSortBasis): void {
 		this.storageService.store(TURBOFILE_IMAGE_GRID_SIZE_SORT_BASIS_STORAGE_KEY, basis, StorageScope.PROFILE, StorageTarget.USER);
 		for (const state of this.getVisibleImageGridStates()) {
-			if (state.sortKey === 'size') {
+			if (state.sortKey === 'size' && !this.requestImageGridSortAttributes(state)) {
 				this.resortImageGridState(state);
 				this.updateImageGridAfterSort(state);
 			}
@@ -3042,7 +3197,10 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private showKeyboardShortcutGuide(): void {
-		this.showDialogInfo(localize('turbofile.shortcuts', "快捷键说明"), localize('turbofile.shortcutGuideMessage', "Ctrl+C 复制，Ctrl+X 剪切，Ctrl+V 粘贴，Delete 删除，Shift+Delete 永久删除，F2 重命名，Ctrl+A 全选，Enter 打开。"));
+		if (!this.container || this.readerDialog.value) {
+			return;
+		}
+		this.readerDialog.value = showTurboFileShortcutGuide(this.container.ownerDocument, () => this.readerDialog.clear());
 	}
 
 	private showTransferProtocolGuide(): void {
@@ -3050,15 +3208,13 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private showReleaseNotes(): void {
-		this.dialogState = {
-			kind: 'releaseNotes',
-			title: localize('turbofile.releaseNotes', "更新日志"),
-			message: localize('turbofile.releaseNotesVersion', "当前版本：{0}", this.productService.version),
-			detail: getTurboFileReleaseHistory(),
-			confirmLabel: localize('turbofile.releaseNotesDone', "知道了"),
-			resolve: () => undefined
-		};
-		this.render();
+		if (!this.container || this.readerDialog.value) {
+			return;
+		}
+		this.readerDialog.value = showTurboFileReleaseDialog(
+			this.container.ownerDocument, this.productService, this.openerService,
+			renderTurboFileIcon('lightning-charge-fill'), () => this.readerDialog.clear()
+		);
 	}
 
 	private async openThirdPartyNotices(): Promise<void> {
@@ -3084,7 +3240,7 @@ export class TurboFileEditor extends EditorPane {
 		button.dataset.updateVersion = version;
 		const notes = 'update' in state ? state.update?.releaseNotes : undefined;
 		const knownRelease = turboFileReleaseNotes.find(release => release.version === version);
-		const summary = summarizeTurboFileReleaseNotes(notes) || knownRelease?.changes.map(change => `• ${change}`).join('\n') || localize('turbofile.updateNoNotes', "此版本未提供更新说明。");
+		const summary = summarizeTurboFileReleaseNotes(notes) || knownRelease?.changes.map(change => `• ${change.text}`).join('\n') || localize('turbofile.updateNoNotes', "此版本未提供更新说明。");
 		const hover = $('.turbofile-update-hover');
 		this.titlebarUpdateHoverHeading = $('strong', undefined, `${title} · ${label}`);
 		hover.appendChild(this.titlebarUpdateHoverHeading);
@@ -3509,7 +3665,9 @@ export class TurboFileEditor extends EditorPane {
 		}
 		this.container.style.setProperty('--turbofile-ui-font-size', `${this.getUiFontSize()}px`);
 		this.container.style.setProperty('--turbofile-ui-font-family', this.getUiFontFamily());
-		this.container.style.setProperty('--turbofile-browser-font-size', `${this.getBrowserFontSize()}px`);
+		const browserFontSize = this.getBrowserFontSize();
+		this.fileListRowHeight = Math.max(FILE_LIST_ROW_HEIGHT, browserFontSize + 16);
+		this.container.style.setProperty('--turbofile-browser-font-size', `${browserFontSize}px`);
 		this.container.style.setProperty('--turbofile-browser-font-family', this.getBrowserFontFamily());
 		this.container.style.removeProperty('--turbofile-appearance-contrast-filter');
 		this.container.classList.remove('is-appearance-pointer', 'is-appearance-translucent-sidebar');
@@ -3924,11 +4082,13 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	get needsNativeStatusBar(): boolean {
-		return this.activePage !== 'devices' && this.activePage !== 'tasks';
+		const preview = this.getActiveImageGridPreviewState();
+		return this.activePage !== 'devices' && this.activePage !== 'tasks' && this.activePage !== 'images' && (!preview || preview.previewInPane);
 	}
 
 	private setActivePage(page: TurboFileWorkbenchPage): void {
 		if (page !== this.activePage) {
+			this.quickLook.clear();
 			this.closeDeviceSelect(undefined, false);
 		}
 		if (page !== 'images' && page !== 'transfer' && (this.imageGridState || this.paneImageGridStates.left || this.paneImageGridStates.right)) {
@@ -3937,9 +4097,6 @@ export class TurboFileEditor extends EditorPane {
 			this.clearImageGridScrollTimer();
 			this.clearImageGridScrollRaf();
 			this.clearImageGridThumbnailQueue();
-			this.clearImageGridPreviewPrefetchTimer();
-			this.imagePreviewAnalysis = undefined;
-			this.clearImagePreviewRender();
 		}
 		this.activePage = page;
 		if (page !== 'transfer') {
@@ -4222,7 +4379,12 @@ export class TurboFileEditor extends EditorPane {
 		const paneImageGridState = this.activePage === 'transfer' ? this.paneImageGridStates[side] : undefined;
 		if (paneImageGridState) {
 			pane.classList.add('turbofile-pane-image-grid');
-			pane.appendChild(this.renderImageGridPage(paneImageGridState));
+			if (paneImageGridState.previewVisible && paneImageGridState.previewInPane) {
+				pane.classList.add('turbofile-pane-preview');
+				pane.appendChild(paneImageGridState.previewOverlay ?? this.renderImagePreviewOverlay(paneImageGridState));
+			} else {
+				pane.appendChild(this.renderImageGridPage(paneImageGridState));
+			}
 			return pane;
 		}
 		const browserTitle = state.trashMode.active
@@ -4243,17 +4405,16 @@ export class TurboFileEditor extends EditorPane {
 		this.updatePaneItemCountElement(side, itemCount);
 		toolbarTitle.appendChild(itemCount);
 		toolbar.appendChild(toolbarTitle);
-		this.appendPaneSortButton(toolbar, side);
 		this.appendDragOperationButton(toolbar, side);
-		this.appendToolbarButton(toolbar, Codicon.refresh, '刷新', () => this.refreshPane(side, { force: true }), 'arrow-clockwise', undefined, 'refresh');
-		this.appendToolbarButton(toolbar, Codicon.search, '搜索', () => this.searchInPane(side), 'search', undefined, 'search');
-		if (!state.trashMode.active) {
-			this.appendToolbarButton(toolbar, Codicon.trash, '删除选中项', () => this.deleteSelected(side), 'trash', undefined, 'delete');
-			this.appendRecycleBinButton(toolbar, side);
-		}
+		this.appendPaneSortButton(toolbar, side);
+		this.appendToolbarButton(toolbar, Codicon.refresh, '刷新', () => this.refreshFileList(side), 'arrow-clockwise', undefined, 'refresh');
+		this.appendToolbarButton(toolbar, Codicon.search, localize('turbofile.findShortcut', "搜索当前目录，可包含子目录 (Ctrl+F)"), () => this.searchInPane(side), 'search', undefined, 'search');
 		this.appendToolbarButton(toolbar, Codicon.copy, '复制当前路径', () => { void this.copyPanePath(side); }, 'files', undefined, 'copy-path');
 		this.appendToolbarButton(toolbar, Codicon.fileMedia, '展开图片', () => this.openImageGrid(side), 'grid-3x3-gap', undefined, 'images');
 		this.appendToolbarButton(toolbar, side === 'left' ? Codicon.layoutSidebarLeft : Codicon.layoutSidebarRight, '在当前侧展开图片', () => this.openImageGrid(side, undefined, false, 'grid', 'pane'), undefined, undefined, 'image-pane');
+		if (!state.trashMode.active) {
+			this.appendRecycleBinButton(toolbar, side);
+		}
 		this.appendToolbarButton(toolbar, Codicon.terminal, '打开终端', () => this.openTerminal(side), undefined, undefined, 'terminal');
 		if (state.trashMode.active) {
 			this.appendToolbarButton(toolbar, Codicon.arrowLeft, state.trashMode.browseItem ? localize('turbofile.recycleBinBackToRoot', "返回回收站") : localize('turbofile.recycleBinBack', "返回"), () => state.trashMode.browseItem ? this.leaveTrashDirectory(side) : this.leaveTrashView(side));
@@ -4270,7 +4431,7 @@ export class TurboFileEditor extends EditorPane {
 		);
 
 		const pathbar = this.renderPanePathbar(side, device, state, side === 'left' ? 'primary' : 'success');
-		const selectedCount = this.getSelectedTransferItems(side).length;
+		const selectedCount = this.getPaneSelectedItemCount(side);
 		if (selectedCount > 1) {
 			const selectionCount = $('.turbofile-selection-count');
 			selectionCount.textContent = `已选 ${selectedCount} 项`;
@@ -4281,6 +4442,7 @@ export class TurboFileEditor extends EditorPane {
 		browserHeader.appendChild(pathbar);
 
 		const list = $('.turbofile-file-list');
+		list.setAttribute('aria-label', browserTitle);
 		list.classList.toggle('is-external-drop-target', this.externalDropTargetSide === side);
 		list.classList.add('show-file-icons');
 		list.tabIndex = 0;
@@ -4299,6 +4461,9 @@ export class TurboFileEditor extends EditorPane {
 			}
 		});
 		list.addEventListener('keydown', event => {
+			if (event.target !== list || this.handleFileListNavigation(side, list, event)) {
+				return;
+			}
 			if (event.key === 'F2') {
 				event.preventDefault();
 				this.setActiveFilePaneSide(side);
@@ -4755,6 +4920,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 
 		state.items = [];
+		this.showPaneDirectoryActivity(side, true);
 		try {
 			const listing = await this.loadPaneDirectory(device, path, false, 'foreground', needsAttributes);
 			if (this.paneRequestSeq[side] !== requestId || this.paneStates[side].path !== path) {
@@ -4764,10 +4930,7 @@ export class TurboFileEditor extends EditorPane {
 			this.syncPaneNavigationFrom(side, path);
 		} catch (error) {
 			if (this.paneRequestSeq[side] === requestId) {
-				const message = error instanceof Error ? error.message : String(error);
-				state.error = message;
-				this.setDeviceRuntimeStatus(device, 'offline');
-				this.statusMessage = `${device.name} 目录刷新失败：${message}`;
+				this.setPaneDirectoryError(side, device, error);
 			}
 		} finally {
 			if (this.paneRequestSeq[side] === requestId) {
@@ -4791,6 +4954,107 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 		void this.refreshPane(otherSide, { path, force: false, silent: true });
+	}
+
+	private handleFileListNavigation(side: 'left' | 'right', list: HTMLElement, event: KeyboardEvent): boolean {
+		if (event.isComposing || event.defaultPrevented || this.dialogState) {
+			return false;
+		}
+		const state = this.paneStates[side];
+		const key = event.key;
+		if (event.ctrlKey || event.metaKey) {
+			if (event.altKey || event.shiftKey) {
+				return false;
+			}
+			if (key.toLowerCase() === 'l' && !state.trashMode.active) {
+				const display = list.closest('.turbofile-pane')?.querySelector<HTMLElement>('.turbofile-path-display');
+				if (display) {
+					this.startPathInlineEdit(side, display);
+				}
+			} else {
+				return false;
+			}
+		} else if (event.altKey ? key === 'ArrowUp' : key === 'Backspace') {
+			if (state.items[0]?.parent && !event.repeat) {
+				void this.openItem(side, state.items[0]);
+			}
+		} else if (event.altKey) {
+			return false;
+		} else if (key === 'F5' && !event.shiftKey) {
+			this.refreshFileList(side);
+		} else if (key === 'Enter') {
+			const item = this.getSelectedItem(side);
+			if (item && !event.repeat) {
+				void this.openItem(side, item);
+			}
+		} else if (key === 'Escape' && state.selectedPath) {
+			this.clearPaneSelection(side);
+			this.updateRenderedSelection(side);
+		} else if (state.items.length && ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End'].includes(key)) {
+			const height = this.getFileListRowHeight(state);
+			const page = Math.max(1, Math.floor(list.clientHeight / height) - 1);
+			const current = state.selectedPath ? state.items.findIndex(item => item.path === state.selectedPath) : -1;
+			const first = state.items[0].parent && state.items.length > 1 ? 1 : 0;
+			let index = current;
+			switch (key) {
+				case 'Home': index = first; break;
+				case 'End': index = state.items.length - 1; break;
+				case 'ArrowDown': index = current < 0 ? first : current + 1; break;
+				case 'ArrowUp': index = current < 0 ? first : current - 1; break;
+				case 'PageDown': index += page; break;
+				case 'PageUp': index -= page; break;
+			}
+			index = Math.max(event.shiftKey ? first : 0, Math.min(index, state.items.length - 1));
+			this.selectItem(side, state.items[index], event, false);
+			list.scrollTop = Math.max((index + 1) * height - list.clientHeight, Math.min(list.scrollTop, index * height));
+			state.scrollTop = list.scrollTop;
+			this.updateFileListVirtualSlice(side, list);
+			this.updateRenderedSelection(side);
+		} else {
+			return false;
+		}
+		event.preventDefault();
+		event.stopPropagation();
+		return true;
+	}
+
+	private refreshFileList(side: 'left' | 'right'): void {
+		if (!this.paneStates[side].loading) {
+			void this.refreshPane(side, { force: true });
+		}
+	}
+
+	private showPaneDirectoryActivity(side: 'left' | 'right', pathChanged: boolean): void {
+		const list = this.getPaneFileListElement(side);
+		const pane = list?.closest('.turbofile-pane');
+		if (!list || !pane) {
+			return;
+		}
+		const state = this.paneStates[side];
+		if (pathChanged || pane.querySelector('.turbofile-path-display.is-error')) {
+			pane.querySelector('.turbofile-pathbar')?.replaceWith(this.renderPanePathbar(side, this.getPaneDevice(side), state, side === 'left' ? 'primary' : 'success'));
+		}
+		if (!state.items.length) {
+			clearNode(list);
+			this.fileListRenderedRange[side] = undefined;
+		}
+		const count = pane.querySelector<HTMLElement>('.turbofile-browser-item-count');
+		if (count) {
+			this.updatePaneItemCountElement(side, count);
+		}
+	}
+
+	private setPaneDirectoryError(side: 'left' | 'right', device: TurboFileDevice, error: unknown): void {
+		const state = this.paneStates[side];
+		const message = error instanceof Error ? error.message : String(error);
+		state.error = message || localize('turbofile.unknownDirectoryError', "无法读取目录");
+		state.items = [];
+		this.clearPaneSelection(side);
+		// A slow or inaccessible directory does not establish that the host went offline.
+		if (/ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|connection refused/i.test(message)) {
+			this.setDeviceRuntimeStatus(device, 'offline');
+		}
+		this.statusMessage = localize('turbofile.directoryRefreshError', "{0} 目录刷新失败：{1}", device.name, state.error);
 	}
 
 	private renderFileList(side: 'left' | 'right', list: HTMLElement): void {
@@ -4872,7 +5136,7 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private getFileListRowHeight(_state: TurboFilePaneState): number {
-		return FILE_LIST_ROW_HEIGHT;
+		return this.fileListRowHeight;
 	}
 
 	private clampFileListScrollTop(side: 'left' | 'right'): void {
@@ -4957,7 +5221,13 @@ export class TurboFileEditor extends EditorPane {
 		const state = this.paneStates[side];
 		const range = this.getFileListRange(state);
 		const rendered = this.fileListRenderedRange[side];
-		if (rendered && rendered.startIndex === range.startIndex && rendered.endIndex === range.endIndex && rendered.total === this.getVisibleFileItems(state).length) {
+		// Keep the current DOM until the viewport approaches either edge of the overscan.
+		const first = Math.floor(state.scrollTop / this.fileListRowHeight);
+		const last = Math.ceil((state.scrollTop + state.viewportHeight) / this.fileListRowHeight);
+		const buffer = Math.floor(FILE_LIST_OVERSCAN_ROWS / 2);
+		if (rendered && rendered.total === state.items.length
+			&& (rendered.startIndex === 0 || first - rendered.startIndex >= buffer)
+			&& (rendered.endIndex === rendered.total || rendered.endIndex - last >= buffer)) {
 			return;
 		}
 
@@ -5001,7 +5271,9 @@ export class TurboFileEditor extends EditorPane {
 		if (!device) {
 			return;
 		}
-		if (!this.paneStates[side].items.some(item => item.attrsPending)) {
+		const state = this.paneStates[side];
+		const range = this.getFileListRange(state);
+		if (!state.items.slice(range.startIndex, range.endIndex).some(item => item.attrsPending)) {
 			return;
 		}
 		if (this.attrsEnrichInFlight[side]) {
@@ -6511,7 +6783,7 @@ export class TurboFileEditor extends EditorPane {
 		return fallbackDetail ? `${label}\n${fallbackDetail}` : label;
 	}
 
-	private getPlannedTransferStrategy(sourceDevice: TurboFileDevice, targetDevice: TurboFileDevice, sourceItem: TurboFileFileItem): TurboFileTransferStrategy {
+	private getPlannedTransferStrategy(sourceDevice: TurboFileDevice, targetDevice: TurboFileDevice, sourceItem: TurboFileFileItem, targetPath: string): TurboFileTransferStrategy {
 		if (sourceDevice.id === LOCAL_WINDOWS_DEVICE_ID && targetDevice.id === LOCAL_WINDOWS_DEVICE_ID) {
 			return 'local-copy';
 		}
@@ -6519,7 +6791,7 @@ export class TurboFileEditor extends EditorPane {
 			return 'remote-copy';
 		}
 		const sourceEndpoint = this.toPlanningEndpoint(sourceDevice, sourceItem.path ?? '');
-		const targetEndpoint = this.toPlanningEndpoint(targetDevice, '');
+		const targetEndpoint = this.toPlanningEndpoint(targetDevice, targetPath);
 		const plan = resolveTransferPlan({
 			source: sourceEndpoint,
 			target: targetEndpoint,
@@ -6529,7 +6801,7 @@ export class TurboFileEditor extends EditorPane {
 		return this.transferAttemptToPlannedStrategy(plan.attempts[0], sourceEndpoint, targetEndpoint);
 	}
 
-	private getPlannedBatchTransferStrategy(sourceDevice: TurboFileDevice, targetDevice: TurboFileDevice, sourceItems: readonly TurboFileFileItem[]): TurboFileTransferStrategy {
+	private getPlannedBatchTransferStrategy(sourceDevice: TurboFileDevice, targetDevice: TurboFileDevice, sourceItems: readonly TurboFileFileItem[], targetPath = ''): TurboFileTransferStrategy {
 		if (!sourceItems.length) {
 			return 'scp-direct';
 		}
@@ -6540,7 +6812,7 @@ export class TurboFileEditor extends EditorPane {
 			return 'remote-copy';
 		}
 		const sourceEndpoint = this.toPlanningEndpoint(sourceDevice, sourceItems[0].path ?? '');
-		const targetEndpoint = this.toPlanningEndpoint(targetDevice, '');
+		const targetEndpoint = this.toPlanningEndpoint(targetDevice, targetPath);
 		const plan = resolveTransferPlan({
 			source: sourceEndpoint,
 			target: targetEndpoint,
@@ -6550,15 +6822,15 @@ export class TurboFileEditor extends EditorPane {
 		return this.transferAttemptToPlannedStrategy(plan.attempts[0], sourceEndpoint, targetEndpoint);
 	}
 
-	private primeTransferTaskStrategy(task: TurboFileTask, sourceDevice: TurboFileDevice, targetDevice: TurboFileDevice, sourceItems: readonly TurboFileFileItem[]): void {
+	private primeTransferTaskStrategy(task: TurboFileTask, sourceDevice: TurboFileDevice, targetDevice: TurboFileDevice, sourceItems: readonly TurboFileFileItem[], targetPath = ''): void {
 		task.transferSource = `${sourceDevice.name} ${sourceItems[0]?.path ?? ''}`;
 		task.transferTarget = targetDevice.name;
 		const sizePolicy = createTurboFileTransferSizePolicy(sourceItems);
 		task.trackTotalBytes = sizePolicy.trackTotalBytes;
 		task.totalBytes = sizePolicy.totalBytes;
 		const plannedStrategy = sourceItems.length > 1
-			? this.getPlannedBatchTransferStrategy(sourceDevice, targetDevice, sourceItems)
-			: this.getPlannedTransferStrategy(sourceDevice, targetDevice, sourceItems[0]);
+			? this.getPlannedBatchTransferStrategy(sourceDevice, targetDevice, sourceItems, targetPath)
+			: this.getPlannedTransferStrategy(sourceDevice, targetDevice, sourceItems[0], targetPath);
 		const initialStrategy = this.shouldDeferSshToSshStrategy(sourceDevice, targetDevice) ? undefined : plannedStrategy;
 		task.strategy = initialStrategy;
 		for (const transferItem of task.transferItems ?? []) {
@@ -6582,7 +6854,7 @@ export class TurboFileEditor extends EditorPane {
 			label: device.name,
 			supportsRsync: device.capabilities.rsync,
 			supportsTar: device.capabilities.tar,
-			preferredProtocol: device.preferredTransferProtocol
+			preferredProtocol: getTurboFilePathProtocol(device, path)
 		};
 	}
 
@@ -7208,7 +7480,8 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private renderImageGridSlice(grid: HTMLElement, state: TurboFileImageGridState, range: TurboFileImageGridRange): void {
-		clearNode(grid);
+		const fragment = grid.ownerDocument.createDocumentFragment();
+		state.visibleCards.clear();
 		grid.style.setProperty('--turbofile-image-grid-columns', String(this.getImageGridEffectiveColumns(state)));
 		grid.style.setProperty('--turbofile-image-grid-scale', String(state.thumbnailScale));
 		this.releaseImageGridImagesOutsideRange(state, range);
@@ -7216,18 +7489,19 @@ export class TurboFileEditor extends EditorPane {
 		if (range.topSpacerHeight > 0) {
 			const topSpacer = $('.turbofile-image-page-spacer');
 			topSpacer.style.height = `${range.topSpacerHeight}px`;
-			grid.appendChild(topSpacer);
+			fragment.appendChild(topSpacer);
 		}
 
 		for (let index = range.startIndex; index < range.endIndex; index++) {
-			grid.appendChild(this.renderImageGridCard(state, state.images[index], index));
+			fragment.appendChild(this.renderImageGridCard(state, state.images[index], index));
 		}
 
 		if (range.bottomSpacerHeight > 0) {
 			const bottomSpacer = $('.turbofile-image-page-spacer');
 			bottomSpacer.style.height = `${range.bottomSpacerHeight}px`;
-			grid.appendChild(bottomSpacer);
+			fragment.appendChild(bottomSpacer);
 		}
+		grid.replaceChildren(fragment);
 		state.renderedRange = {
 			startIndex: range.startIndex,
 			endIndex: range.endIndex,
@@ -7245,21 +7519,27 @@ export class TurboFileEditor extends EditorPane {
 	 */
 	private scheduleImageGridVisibleLoad(state: TurboFileImageGridState): void {
 		this.clearImageGridVisibleLoadTimer(state);
+		if (state.previewInPane) {
+			return;
+		}
 		const timer = setTimeout(() => {
 			this.imageGridVisibleLoadTimers.delete(state);
 			if (!this.isImageGridSurfaceActive(state)) {
 				return;
 			}
-			state.thumbnailLoadToken++;
 			const range = this.getImageGridVirtualRange(state);
-			const indexes: number[] = [];
-			for (let index = range.startIndex; index < range.endIndex; index++) {
-				indexes.push(index);
+			// Reflow and intersection observers can report the same page while SSH is still loading.
+			// Only supersede the in-flight batch when the requested page actually changes.
+			if (range.startIndex !== state.thumbnailLoadRange?.startIndex || range.endIndex !== state.thumbnailLoadRange.endIndex) {
+				state.thumbnailLoadRange = range;
+				state.thumbnailLoadToken++;
 			}
+			const indexes = orderGridThumbnails(range.startIndex, range.endIndex, this.getImageGridEffectiveColumns(state),
+				this.getImageGridRowHeight(state) + IMAGE_GRID_CARD_GAP, state.scrollTop, state.viewportHeight || this.getImageGridDefaultViewportHeight());
 			if (indexes.length) {
 				this.queueImageGridThumbnailLoads(state, indexes, true);
 			}
-		}, IMAGE_GRID_VISIBLE_LOAD_DEBOUNCE_MS);
+		}, !state.thumbnailLoadRange ? 0 : this.getPaneDevice(state.side)?.id === LOCAL_WINDOWS_DEVICE_ID ? 40 : IMAGE_GRID_VISIBLE_LOAD_DEBOUNCE_MS);
 		this.imageGridVisibleLoadTimers.set(state, timer);
 	}
 
@@ -7292,7 +7572,7 @@ export class TurboFileEditor extends EditorPane {
 			thumb.addEventListener('load', () => {
 				image.width = Math.max(1, thumb.naturalWidth || image.width || 1);
 				image.height = Math.max(1, thumb.naturalHeight || image.height || 1);
-				const currentIndex = state.images.indexOf(image);
+				const currentIndex = currentImageGridIndex(state, image, index);
 				if (currentIndex >= 0) {
 					this.updateImageGridCard(state, currentIndex);
 				}
@@ -7306,7 +7586,8 @@ export class TurboFileEditor extends EditorPane {
 			placeholder.appendChild(renderIcon(Codicon.fileMedia));
 			preview.appendChild(placeholder);
 		}
-		this.appendImageGridCardChrome(preview, image, index);
+		const dimensions = this.appendImageGridCardChrome(preview, image, index);
+		state.visibleCards.set(image, { preview, dimensions });
 		card.appendChild(preview);
 
 		if (this.shouldShowImageGridNames()) {
@@ -7487,9 +7768,9 @@ export class TurboFileEditor extends EditorPane {
 		image.style.height = '100%';
 	}
 
-	private appendImageGridCardChrome(preview: HTMLElement, image: TurboFileImageGridImage, index: number): void {
+	private appendImageGridCardChrome(preview: HTMLElement, image: TurboFileImageGridImage, index: number): HTMLElement | undefined {
 		if (!this.shouldShowImageGridHoverInfo()) {
-			return;
+			return undefined;
 		}
 		const info = $('.turbofile-image-page-card-info');
 
@@ -7505,6 +7786,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 		info.appendChild(dimensions);
 		preview.appendChild(info);
+		return dimensions;
 	}
 
 	private getImageGridCardDimensionsLabel(image: TurboFileImageGridImage): string {
@@ -7517,12 +7799,27 @@ export class TurboFileEditor extends EditorPane {
 			return overlay;
 		}
 
-		this.setActiveImageGridState(state);
+		state.previewOverlay = overlay;
 		overlay.tabIndex = -1;
-		overlay.setAttribute('role', 'dialog');
-		overlay.setAttribute('aria-modal', 'true');
-		overlay.setAttribute('aria-label', 'Image preview');
-		overlay.addEventListener('wheel', event => this.handleImagePreviewWheel(event, state));
+		overlay.classList.toggle('is-in-pane', state.previewInPane);
+		overlay.setAttribute('role', state.previewInPane ? 'region' : 'dialog');
+		if (!state.previewInPane) {
+			overlay.setAttribute('aria-modal', 'true');
+		}
+		overlay.setAttribute('aria-label', '图片预览');
+		const focusPreview = () => {
+			this.setActiveImageGridState(state);
+			// Canvas panning prevents the browser's default focus change.
+			if (state.previewInPane && !overlay.contains(overlay.ownerDocument.activeElement)) {
+				overlay.focus({ preventScroll: true });
+			}
+		};
+		overlay.addEventListener('pointerdown', focusPreview, true);
+		overlay.addEventListener('focusin', () => this.setActiveImageGridState(state));
+		overlay.addEventListener('wheel', event => {
+			focusPreview();
+			this.handleImagePreviewWheel(event, state);
+		});
 		overlay.addEventListener('click', event => {
 			if (event.target === overlay) {
 				this.closeImageGridPreview(state);
@@ -7552,6 +7849,14 @@ export class TurboFileEditor extends EditorPane {
 		overlay.appendChild(stage);
 
 		const toolbar = $('.turbofile-image-preview-toolbar');
+		const fit = this.renderImagePreviewTopAction(Codicon.screenFull, this.imagePreviewFitLabel(state), () => this.toggleImagePreviewFit(state), state.previewFitToWindow);
+		fit.dataset.turbofilePreviewToggle = 'fit-to-window';
+		fit.setAttribute('aria-pressed', String(state.previewFitToWindow));
+		toolbar.appendChild(fit);
+		const split = this.renderImagePreviewTopAction(Codicon.splitHorizontal, state.previewInPane ? '全窗口预览' : '单侧预览', () => this.toggleImagePreviewSplit(state), state.previewInPane);
+		split.dataset.turbofilePreviewToggle = 'split';
+		split.setAttribute('aria-pressed', String(state.previewInPane));
+		toolbar.appendChild(split);
 		const pixelInspector = this.renderImagePreviewTopAction(Codicon.symbolColor, 'RGB 像素检查', () => this.toggleImagePreviewPixelInspector(state), state.pixelInspectorVisible);
 		pixelInspector.dataset.turbofilePreviewToggle = 'pixel-inspector';
 		toolbar.appendChild(pixelInspector);
@@ -7592,11 +7897,36 @@ export class TurboFileEditor extends EditorPane {
 		navigation.appendChild(next);
 		overlay.appendChild(navigation);
 		getWindow(overlay).requestAnimationFrame(() => {
-			if (overlay.isConnected) {
+			if (overlay.isConnected && this.getActiveImageGridPreviewState() === state && !this.dialogState) {
 				overlay.focus({ preventScroll: true });
 			}
 		});
 		return overlay;
+	}
+
+	private toggleImagePreviewSplit(state: TurboFileImageGridState): void {
+		if (!state.previewVisible || !this.isImageGridSurfaceActive(state)) {
+			return;
+		}
+		// Move the existing grid, including its decoded images and pending requests, into its source pane.
+		if (state.displayMode === 'page') {
+			this.releaseImageGridState(this.paneImageGridStates[state.side]);
+			state.displayMode = 'pane';
+			this.paneImageGridStates[state.side] = state;
+			this.activePage = 'transfer';
+			this.updateTransferTabsVisibility();
+		}
+		state.previewInPane = !state.previewInPane;
+		state.previewOverlay = undefined;
+		state.previewFitPending = true;
+		if (state.previewInPane) {
+			this.clearImageGridVisibleLoadTimer(state);
+		}
+		this.maximizedPane = undefined;
+		this.setActiveImageGridState(state);
+		this.setSingleImageGridSelection(state, state.selectedIndex);
+		this.notifyActivePageChanged();
+		this.render();
 	}
 
 	private renderImagePreviewTopAction(icon: ThemeIcon, label: string, handler: () => void, active = false): HTMLButtonElement {
@@ -7678,21 +8008,21 @@ export class TurboFileEditor extends EditorPane {
 
 		const selected = state.images[state.selectedIndex];
 		const src = this.getImagePreviewSource(selected);
-		const analysis = selected && src ? this.prepareImagePreviewAnalysis(selected, src) : undefined;
+		const analysis = selected && src ? this.prepareImagePreviewAnalysis(state, selected, src) : undefined;
 		this.drawImagePreviewHistogram(canvas, analysis);
 		return panel;
 	}
 
-	private renderImagePreviewInfoStripContent(info: HTMLElement, state: TurboFileImageGridState): void {
+	private renderImagePreviewInfoStripContent(info: HTMLElement, state: TurboFileImageGridState, imageIndex = state.selectedIndex): void {
 		clearNode(info);
-		info.setAttribute('aria-label', this.getImagePreviewCaption(state));
-		const image = state.images[state.selectedIndex];
+		info.setAttribute('aria-label', this.getImagePreviewCaption(state, imageIndex));
+		const image = state.images[imageIndex];
 		if (!image) {
 			return;
 		}
 
 		const index = $('span.turbofile-image-preview-info-index');
-		index.textContent = `${state.selectedIndex + 1} / ${state.images.length}`;
+		index.textContent = `${imageIndex + 1} / ${state.images.length}`;
 		info.appendChild(index);
 
 		const name = $('span.turbofile-image-preview-info-name');
@@ -7710,8 +8040,9 @@ export class TurboFileEditor extends EditorPane {
 		button.classList.add(delta < 0 ? 'is-left' : 'is-right');
 		const targetIndex = state.selectedIndex + delta;
 		const image = state.images[targetIndex];
-		button.disabled = !image;
-		if (image) {
+		button.disabled = !image || targetIndex === state.selectedIndex;
+		button.setAttribute('aria-label', delta < 0 ? '上一张图片' : '下一张图片');
+		if (image && !state.previewInPane) {
 			const src = this.getImagePreviewThumbnailSource(image);
 			if (src) {
 				const thumb = document.createElement('img');
@@ -7742,12 +8073,17 @@ export class TurboFileEditor extends EditorPane {
 			figure.addEventListener('pointerdown', event => this.handleImagePreviewPointerDown(event, state));
 			figure.addEventListener('contextmenu', event => this.showPreviewImageContextMenu(event));
 			if (state.pixelInspectorVisible) {
-				this.attachImagePreviewPixelInspector(stage, figure, selected, previewSrc);
+				this.attachImagePreviewPixelInspector(figure, state);
 			}
 			stage.appendChild(figure);
 			this.renderImagePreviewCanvas(state);
 			return;
 		}
+		this.appendImagePreviewPlaceholder(stage, selected);
+	}
+
+	private appendImagePreviewPlaceholder(stage: HTMLElement, selected: TurboFileImageGridImage | undefined): void {
+		const previewSrc = this.getImagePreviewSource(selected);
 		// While the full-resolution original is still loading/decoding, show the grid thumbnail (already
 		// in memory) immediately so the preview feels instant — the sharp original swaps in on a later
 		// re-render once decoded. This mirrors how the web gallery shows a thumbnail then sharpens.
@@ -7811,8 +8147,9 @@ export class TurboFileEditor extends EditorPane {
 		}
 
 		const key = this.getImagePreviewKey(image, src);
-		const current = this.imagePreviewRender;
+		const current = state.previewRender;
 		if (current?.key === key) {
+			current.refreshPixelInspector = undefined;
 			current.canvas = canvas;
 			current.context = context;
 			this.observeImagePreviewCanvas(canvas, state);
@@ -7830,9 +8167,9 @@ export class TurboFileEditor extends EditorPane {
 			width: Math.max(1, decodedImage?.naturalWidth || image.width || 1),
 			height: Math.max(1, decodedImage?.naturalHeight || image.height || 1),
 			ready: !!decodedImage,
-			requestSeq: ++this.imagePreviewRenderSeq
+			requestSeq: ++state.previewRenderSeq
 		};
-		this.imagePreviewRender = render;
+		state.previewRender = render;
 		this.observeImagePreviewCanvas(canvas, state);
 		this.queueImagePreviewCanvasRender(state);
 		if (decodedImage) {
@@ -7842,7 +8179,7 @@ export class TurboFileEditor extends EditorPane {
 		const loader = new Image();
 		loader.decoding = 'async';
 		loader.onload = () => {
-			if (this.imagePreviewRender !== render || render.requestSeq !== this.imagePreviewRenderSeq) {
+			if (state.previewRender !== render || render.requestSeq !== state.previewRenderSeq) {
 				return;
 			}
 			render.image = loader;
@@ -7857,7 +8194,7 @@ export class TurboFileEditor extends EditorPane {
 			this.renderImagePreviewCanvas(state);
 		};
 		loader.onerror = () => {
-			if (this.imagePreviewRender === render) {
+			if (state.previewRender === render) {
 				render.ready = false;
 				this.renderImagePreviewCanvas(state);
 			}
@@ -7939,7 +8276,7 @@ export class TurboFileEditor extends EditorPane {
 		setTimeout(() => {
 			const currentIndex = state.images.indexOf(image);
 			if (this.isImageGridSurfaceActive(state) && currentIndex >= 0 && this.shouldKeepImageGridPreview(state, currentIndex)) {
-				void this.ensureImageGridPreviewLoaded(state, currentIndex, this.imageGridPreviewRequestSeq);
+				void this.ensureImageGridPreviewLoaded(state, currentIndex, state.previewRequestSeq);
 			}
 		}, IMAGE_GRID_TRANSIENT_RETRY_DELAY_MS);
 		return true;
@@ -7988,29 +8325,36 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private observeImagePreviewCanvas(canvas: HTMLCanvasElement, state: TurboFileImageGridState = this.getActiveImageGridPreviewState() ?? this.imageGridState!): void {
-		this.imagePreviewResizeObserver?.disconnect();
+		state.previewResizeObserver?.disconnect();
 		if (typeof ResizeObserver === 'undefined') {
 			return;
 		}
-		this.imagePreviewResizeObserver = new ResizeObserver(() => this.renderImagePreviewCanvas(state));
-		this.imagePreviewResizeObserver.observe(canvas);
+		state.previewResizeObserver = new ResizeObserver(() => this.renderImagePreviewCanvas(state));
+		state.previewResizeObserver.observe(canvas);
 	}
 
 	private queueImagePreviewCanvasRender(state: TurboFileImageGridState = this.getActiveImageGridPreviewState() ?? this.imageGridState!): void {
-		const canvas = this.imagePreviewRender?.canvas;
+		const canvas = state.previewRender?.canvas;
 		const ownerWindow = canvas ? getWindow(canvas) : getWindow(this.container ?? document.body);
 		ownerWindow.requestAnimationFrame(() => this.renderImagePreviewCanvas(state));
 	}
 
 	private renderImagePreviewCanvas(state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void {
-		const render = this.imagePreviewRender;
+		const render = state?.previewRender;
 		if (!state?.previewVisible || !render) {
 			return;
 		}
+		this.drawImagePreviewFrame(state, render, state.previewSamplingMode);
+		this.updateImagePreviewZoomValue(state);
+	}
 
+	private drawImagePreviewFrame(state: TurboFilePreviewView, render: TurboFileImagePreviewRender, sampling: TurboFileImagePreviewSamplingMode): void {
 		const rect = render.canvas.getBoundingClientRect();
-		const cssWidth = Math.max(1, rect.width);
-		const cssHeight = Math.max(1, rect.height);
+		if (!rect.width || !rect.height) {
+			return;
+		}
+		const cssWidth = rect.width;
+		const cssHeight = rect.height;
 		const ownerWindow = getWindow(render.canvas);
 		const dpr = Math.max(1, ownerWindow.devicePixelRatio || 1);
 		const backingWidth = Math.max(1, Math.round(cssWidth * dpr));
@@ -8023,27 +8367,26 @@ export class TurboFileEditor extends EditorPane {
 		render.context.setTransform(dpr, 0, 0, dpr, 0, 0);
 		render.context.clearRect(0, 0, cssWidth, cssHeight);
 		if (!render.ready || !render.image) {
-			this.updateImagePreviewZoomValue(state);
 			return;
 		}
 
-		if (state.previewFitPending) {
+		if (state.previewFitPending || state.previewFitToWindow) {
 			this.resetImagePreviewViewToFit(state, render, cssWidth, cssHeight);
 		}
 
 		this.limitImagePreviewOffset(state, render, cssWidth, cssHeight);
-		const shouldSmooth = state.previewSamplingMode === 'smooth';
+		const shouldSmooth = sampling === 'smooth';
 		render.context.imageSmoothingEnabled = shouldSmooth;
 		render.context.imageSmoothingQuality = 'low';
 		const draw = this.getImagePreviewDrawRects(state, render, cssWidth, cssHeight);
 		if (draw) {
 			render.context.drawImage(render.image, draw.sourceX, draw.sourceY, draw.sourceWidth, draw.sourceHeight, draw.destX, draw.destY, draw.destWidth, draw.destHeight);
 		}
-		this.updateImagePreviewZoomValue(state);
+		render.refreshPixelInspector?.();
 	}
 
-	private getImagePreviewDrawRects(state: TurboFileImageGridState, render: TurboFileImagePreviewRender, viewportWidth: number, viewportHeight: number): TurboFileImagePreviewDrawRects | undefined {
-		const scale = Math.max(IMAGE_PREVIEW_ZOOM_MIN, state.previewZoom);
+	private getImagePreviewDrawRects(state: TurboFilePreviewView, render: TurboFileImagePreviewRender, viewportWidth: number, viewportHeight: number): TurboFileImagePreviewDrawRects | undefined {
+		const scale = state.previewZoom;
 		const scaledWidth = render.width * scale;
 		const scaledHeight = render.height * scale;
 		const imageLeft = state.previewPanX;
@@ -8072,16 +8415,16 @@ export class TurboFileEditor extends EditorPane {
 		};
 	}
 
-	private resetImagePreviewViewToFit(state: TurboFileImageGridState, render: TurboFileImagePreviewRender, viewportWidth: number, viewportHeight: number): void {
+	private resetImagePreviewViewToFit(state: TurboFilePreviewView, render: TurboFileImagePreviewRender, viewportWidth: number, viewportHeight: number): void {
 		const fitScale = Math.min(viewportWidth / render.width, viewportHeight / render.height);
-		const scale = Math.min(Math.max(IMAGE_PREVIEW_ZOOM_MIN, fitScale), 1);
+		const scale = state.previewFitToWindow ? fitScale : Math.min(fitScale, 1);
 		state.previewZoom = scale;
 		state.previewPanX = (viewportWidth - render.width * scale) / 2;
 		state.previewPanY = (viewportHeight - render.height * scale) / 2;
 		state.previewFitPending = false;
 	}
 
-	private limitImagePreviewOffset(state: TurboFileImageGridState, render: TurboFileImagePreviewRender, viewportWidth?: number, viewportHeight?: number): void {
+	private limitImagePreviewOffset(state: TurboFilePreviewView, render: TurboFileImagePreviewRender, viewportWidth?: number, viewportHeight?: number): void {
 		const rect = render.canvas.getBoundingClientRect();
 		const width = Math.max(1, viewportWidth ?? rect.width);
 		const height = Math.max(1, viewportHeight ?? rect.height);
@@ -8098,7 +8441,7 @@ export class TurboFileEditor extends EditorPane {
 	private handleImagePreviewWheel(event: WheelEvent, state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void {
 		event.preventDefault();
 		event.stopPropagation();
-		const render = this.imagePreviewRender;
+		const render = state?.previewRender;
 		if (!state?.previewVisible || !render?.ready) {
 			return;
 		}
@@ -8112,7 +8455,7 @@ export class TurboFileEditor extends EditorPane {
 		if (event.button !== 0) {
 			return;
 		}
-		const render = this.imagePreviewRender;
+		const render = state?.previewRender;
 		if (!state?.previewVisible || !render?.ready) {
 			return;
 		}
@@ -8146,98 +8489,96 @@ export class TurboFileEditor extends EditorPane {
 		figure.addEventListener('pointercancel', end);
 	}
 
-	private attachImagePreviewPixelInspector(stage: HTMLElement, figure: HTMLElement, image: TurboFileImageGridImage, src: string): void {
-		if (figure.dataset.turbofilePixelInspectorAttached === 'true') {
+	private attachImagePreviewPixelInspector(figure: HTMLElement, state: TurboFileImageGridState): void {
+		const render = state?.previewRender;
+		if (!render || !figure.contains(render.canvas) || figure.querySelector('.turbofile-image-preview-pixel-tooltip')) {
 			return;
 		}
 		const tooltip = $('.turbofile-image-preview-pixel-tooltip');
-		tooltip.textContent = 'Loading RGB...';
-		stage.appendChild(tooltip);
-		figure.dataset.turbofilePixelInspectorAttached = 'true';
-		this.prepareImagePreviewAnalysis(image, src);
-		figure.addEventListener('mousemove', event => {
-			if (figure.dataset.turbofilePixelInspectorAttached !== 'true') {
+		const grid = tooltip.appendChild($('.turbofile-image-preview-pixel-grid'));
+		const sample = grid.appendChild(figure.ownerDocument.createElement('canvas'));
+		sample.width = 15;
+		sample.height = 9;
+		const context = sample.getContext('2d', { willReadFrequently: true });
+		if (!context) {
+			return;
+		}
+		const centerX = Math.floor(sample.width / 2);
+		const centerY = Math.floor(sample.height / 2);
+		const coords = tooltip.appendChild($('.turbofile-image-preview-pixel-coords'));
+		const color = tooltip.appendChild($('.turbofile-image-preview-pixel-color'));
+		const swatch = color.appendChild($('span.turbofile-image-preview-pixel-swatch'));
+		const value = color.appendChild($('span'));
+		figure.appendChild(tooltip);
+
+		let pointer: MouseEvent | undefined;
+		let frame: number | undefined;
+		let lastX = -1;
+		let lastY = -1;
+		const update = () => {
+			frame = undefined;
+			const event = pointer;
+			if (!event || !state.pixelInspectorVisible || !figure.isConnected || state.previewRender !== render || !render.image) {
 				tooltip.classList.remove('is-visible');
 				return;
 			}
-			this.updateImagePreviewPixelTooltip(event, stage, tooltip, image, src);
+
+			const canvasRect = render.canvas.getBoundingClientRect();
+			const draw = this.getImagePreviewDrawRects(state, render, canvasRect.width, canvasRect.height);
+			if (!draw) {
+				tooltip.classList.remove('is-visible');
+				return;
+			}
+			const imageX = draw.sourceX + (event.clientX - canvasRect.left - draw.destX) * (draw.sourceWidth / draw.destWidth);
+			const imageY = draw.sourceY + (event.clientY - canvasRect.top - draw.destY) * (draw.sourceHeight / draw.destHeight);
+			const x = Math.floor(imageX);
+			const y = Math.floor(imageY);
+			if (x < 0 || x >= render.width || y < 0 || y >= render.height) {
+				tooltip.classList.remove('is-visible');
+				return;
+			}
+
+			// Measure before changing the text to avoid forcing layout on every pixel change.
+			tooltip.classList.add('is-visible');
+			const left = getTurboFilePixelInspectorOffset(event.clientX - canvasRect.left, canvasRect.width, tooltip.offsetWidth);
+			const top = getTurboFilePixelInspectorOffset(event.clientY - canvasRect.top, canvasRect.height, tooltip.offsetHeight);
+			if (x !== lastX || y !== lastY) {
+				// Sample the decoded image 1:1, before viewport smoothing. Canvas clipping keeps
+				// the inspected pixel centered even when part of the neighborhood is off-image.
+				context.clearRect(0, 0, sample.width, sample.height);
+				context.drawImage(render.image, x - centerX, y - centerY, sample.width, sample.height, 0, 0, sample.width, sample.height);
+				const [r, g, b] = context.getImageData(centerX, centerY, 1, 1).data;
+				coords.textContent = `(${x}, ${y})`;
+				value.textContent = `RGB (${r}, ${g}, ${b})`;
+				swatch.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
+				lastX = x;
+				lastY = y;
+			}
+			tooltip.style.transform = `translate(${left}px, ${top}px)`;
+		};
+		const schedule = () => {
+			if (pointer && frame === undefined) {
+				frame = getWindow(figure).requestAnimationFrame(update);
+			}
+		};
+		render.refreshPixelInspector = schedule;
+		figure.addEventListener('mousemove', event => {
+			if (state.pixelInspectorVisible) {
+				pointer = event;
+				schedule();
+			}
 		});
 		figure.addEventListener('mouseleave', () => {
+			pointer = undefined;
 			tooltip.classList.remove('is-visible');
 		});
 	}
 
-	private updateImagePreviewPixelTooltip(event: MouseEvent, stage: HTMLElement, tooltip: HTMLElement, image: TurboFileImageGridImage, src: string): void {
-		const figure = event.currentTarget as HTMLElement | null;
-		const state = this.getActiveImageGridPreviewState();
-		if (!state?.pixelInspectorVisible || figure?.dataset.turbofilePixelInspectorAttached !== 'true' || !figure.classList.contains('is-pixel-inspector')) {
-			tooltip.classList.remove('is-visible');
-			return;
-		}
-		const render = this.imagePreviewRender;
-		const analysis = this.prepareImagePreviewAnalysis(image, src);
-		if (!render || !analysis) {
-			return;
-		}
-
-		const canvasRect = render.canvas.getBoundingClientRect();
-		const stageRect = stage.getBoundingClientRect();
-		const draw = this.getImagePreviewDrawRects(state, render, canvasRect.width, canvasRect.height);
-		if (!draw) {
-			tooltip.classList.remove('is-visible');
-			return;
-		}
-		const imageX = draw.sourceX + (event.clientX - canvasRect.left - draw.destX) * (draw.sourceWidth / draw.destWidth);
-		const imageY = draw.sourceY + (event.clientY - canvasRect.top - draw.destY) * (draw.sourceHeight / draw.destHeight);
-		const x = Math.max(0, Math.min(Math.max(0, analysis.width - 1), Math.floor(imageX)));
-		const y = Math.max(0, Math.min(Math.max(0, analysis.height - 1), Math.floor(imageY)));
-		tooltip.style.left = `${event.clientX - stageRect.left + 12}px`;
-		tooltip.style.top = `${event.clientY - stageRect.top + 12}px`;
-		tooltip.classList.add('is-visible');
-		if (!analysis.ready) {
-			tooltip.textContent = `X: ${x}, Y: ${y}\nLoading RGB...`;
-			return;
-		}
-
-		const pixel = analysis.context.getImageData(x, y, 1, 1).data;
-		const r = pixel[0];
-		const g = pixel[1];
-		const b = pixel[2];
-		tooltip.textContent = `X: ${x}, Y: ${y}\nRGB (${r}, ${g}, ${b})\nHSV (${this.toHsvColor(r, g, b)})`;
-	}
-
-	private toHsvColor(r: number, g: number, b: number): string {
-		const red = r / 255;
-		const green = g / 255;
-		const blue = b / 255;
-		const max = Math.max(red, green, blue);
-		const min = Math.min(red, green, blue);
-		const delta = max - min;
-		let hue = 0;
-		if (delta !== 0) {
-			if (max === red) {
-				hue = ((green - blue) / delta) % 6;
-			} else if (max === green) {
-				hue = (blue - red) / delta + 2;
-			} else {
-				hue = (red - green) / delta + 4;
-			}
-			hue *= 60;
-			if (hue < 0) {
-				hue += 360;
-			}
-		}
-
-		const saturation = max === 0 ? 0 : (delta / max) * 100;
-		const value = max * 100;
-		return `${Math.round(hue)}°, ${Math.round(saturation)}%, ${Math.round(value)}%`;
-	}
-
-	private prepareImagePreviewAnalysis(image: TurboFileImageGridImage, src: string): TurboFileImagePreviewAnalysis | undefined {
+	private prepareImagePreviewAnalysis(state: TurboFileImageGridState, image: TurboFileImageGridImage, src: string): TurboFileImagePreviewAnalysis | undefined {
 		const ownerDocument = this.container?.ownerDocument ?? document;
 		const key = this.getImagePreviewKey(image, src);
-		if (this.imagePreviewAnalysis?.key === key) {
-			return this.imagePreviewAnalysis;
+		if (state.previewAnalysis?.key === key) {
+			return state.previewAnalysis;
 		}
 
 		const canvas = ownerDocument.createElement('canvas');
@@ -8253,12 +8594,12 @@ export class TurboFileEditor extends EditorPane {
 			height: Math.max(1, image.height ?? 1),
 			ready: false
 		};
-		this.imagePreviewAnalysis = analysis;
+		state.previewAnalysis = analysis;
 
 		const loader = new Image();
 		loader.decoding = 'async';
 		loader.onload = () => {
-			if (this.imagePreviewAnalysis !== analysis) {
+			if (state.previewAnalysis !== analysis) {
 				return;
 			}
 			analysis.width = Math.max(1, loader.naturalWidth || image.width || 1);
@@ -8272,7 +8613,7 @@ export class TurboFileEditor extends EditorPane {
 			} catch {
 				analysis.ready = false;
 			}
-			this.updateImagePreviewHistogramCanvas();
+			this.updateImagePreviewHistogramCanvas(state);
 		};
 		loader.src = src;
 		return analysis;
@@ -8332,12 +8673,12 @@ export class TurboFileEditor extends EditorPane {
 		context.fill();
 	}
 
-	private updateImagePreviewHistogramCanvas(state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void {
-		const canvas = this.container?.querySelector<HTMLCanvasElement>('.turbofile-image-preview-histogram-canvas');
+	private updateImagePreviewHistogramCanvas(state: TurboFileImageGridState): void {
+		const canvas = state.previewOverlay?.querySelector<HTMLCanvasElement>('.turbofile-image-preview-histogram-canvas');
 		if (canvas) {
 			const selected = state?.images[state.selectedIndex];
 			const src = this.getImagePreviewSource(selected);
-			const analysis = selected && src ? this.prepareImagePreviewAnalysis(selected, src) : undefined;
+			const analysis = selected && src ? this.prepareImagePreviewAnalysis(state, selected, src) : undefined;
 			this.drawImagePreviewHistogram(canvas, analysis);
 		}
 	}
@@ -8378,16 +8719,15 @@ export class TurboFileEditor extends EditorPane {
 		if (!state?.previewVisible || !this.container) {
 			return;
 		}
-		this.setActiveImageGridState(state);
-		const stage = this.container.querySelector<HTMLElement>('.turbofile-image-preview-stage');
+		const stage = state.previewOverlay?.querySelector<HTMLElement>('.turbofile-image-preview-stage');
 		if (stage) {
 			this.renderImagePreviewStageContent(stage, state);
 		}
-		const caption = this.container.querySelector<HTMLElement>('.turbofile-image-preview-caption');
+		const caption = state.previewOverlay?.querySelector<HTMLElement>('.turbofile-image-preview-footer .turbofile-image-preview-caption');
 		if (caption) {
 			this.renderImagePreviewInfoStripContent(caption, state);
 		}
-		const zoomValue = this.container.querySelector<HTMLButtonElement>('.turbofile-image-preview-zoom-value');
+		const zoomValue = state.previewOverlay?.querySelector<HTMLButtonElement>('.turbofile-image-preview-zoom-value');
 		if (zoomValue) {
 			zoomValue.textContent = this.getImagePreviewZoomLabel(state);
 		}
@@ -8398,8 +8738,8 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private updateImagePreviewSideButtons(state: TurboFileImageGridState): void {
-		const overlay = this.container?.querySelector<HTMLElement>('.turbofile-image-preview-overlay');
-		if (!overlay || this.getActiveImageGridPreviewState() !== state || !state.previewVisible) {
+		const overlay = state.previewOverlay;
+		if (!overlay || !state.previewVisible) {
 			return;
 		}
 		for (const button of Array.from(overlay.querySelectorAll('.turbofile-image-preview-side'))) {
@@ -8409,8 +8749,8 @@ export class TurboFileEditor extends EditorPane {
 		overlay.appendChild(this.renderImagePreviewSideButton(state, 1));
 	}
 
-	private updateImagePreviewToggleButton(toggle: string, active: boolean): void {
-		const button = this.container?.querySelector<HTMLButtonElement>(`.turbofile-image-preview-action[data-turbofile-preview-toggle="${toggle}"]`);
+	private updateImagePreviewToggleButton(state: TurboFileImageGridState, toggle: string, active: boolean): void {
+		const button = state.previewOverlay?.querySelector<HTMLButtonElement>(`.turbofile-image-preview-action[data-turbofile-preview-toggle="${toggle}"]`);
 		if (!button) {
 			return;
 		}
@@ -8423,29 +8763,22 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private updateImagePreviewPixelInspectorInPlace(state: TurboFileImageGridState): void {
-		const stage = this.container?.querySelector<HTMLElement>('.turbofile-image-preview-stage');
+		const stage = state.previewOverlay?.querySelector<HTMLElement>('.turbofile-image-preview-stage');
 		const figure = stage?.querySelector<HTMLElement>('.turbofile-image-preview-figure');
 		if (!stage || !figure) {
 			return;
 		}
 
 		figure.classList.toggle('is-pixel-inspector', state.pixelInspectorVisible);
-		const tooltip = stage.querySelector<HTMLElement>('.turbofile-image-preview-pixel-tooltip');
-		if (!state.pixelInspectorVisible) {
-			delete figure.dataset.turbofilePixelInspectorAttached;
-			tooltip?.remove();
-			return;
-		}
-
-		const selected = state.images[state.selectedIndex];
-		const previewSrc = this.getImagePreviewSource(selected);
-		if (selected && previewSrc) {
-			this.attachImagePreviewPixelInspector(stage, figure, selected, previewSrc);
+		if (state.pixelInspectorVisible) {
+			this.attachImagePreviewPixelInspector(figure, state);
+		} else {
+			figure.querySelector('.turbofile-image-preview-pixel-tooltip')?.classList.remove('is-visible');
 		}
 	}
 
 	private updateImagePreviewHistogramInPlace(state: TurboFileImageGridState): void {
-		const overlay = this.container?.querySelector<HTMLElement>('.turbofile-image-preview-overlay');
+		const overlay = state.previewOverlay;
 		const panel = overlay?.querySelector<HTMLElement>('.turbofile-image-preview-histogram');
 		if (!overlay) {
 			return;
@@ -8742,7 +9075,7 @@ export class TurboFileEditor extends EditorPane {
 		button.dataset.turbofileAction = 'sort';
 		button.title = `排序：${this.getPaneSortLabel(state.sortKey)}，${this.getPaneSortDirectionLabel(state.sortDirection)}`;
 		button.setAttribute('aria-label', button.title);
-		button.appendChild(renderTurboFileSortIcon());
+		button.appendChild(renderTurboFileIcon('sort'));
 		button.addEventListener('click', event => this.showPaneSortMenu(side, event));
 		parent.appendChild(button);
 	}
@@ -8843,13 +9176,6 @@ export class TurboFileEditor extends EditorPane {
 		}
 
 		const panel = $('.turbofile-dialog-panel');
-		const isReleaseNotes = state.kind === 'releaseNotes';
-		if (isReleaseNotes) {
-			panel.classList.add('turbofile-release-notes-panel');
-			panel.setAttribute('role', 'dialog');
-			panel.setAttribute('aria-modal', 'true');
-			panel.setAttribute('aria-label', state.title);
-		}
 		if (state.danger) {
 			panel.classList.add('is-danger');
 		}
@@ -8869,12 +9195,7 @@ export class TurboFileEditor extends EditorPane {
 		if (state.detail) {
 			const detail = $('div.turbofile-dialog-detail');
 			detail.textContent = state.detail;
-			if (isReleaseNotes) {
-				detail.tabIndex = 0;
-				panel.appendChild(detail);
-			} else {
-				copy.appendChild(detail);
-			}
+			copy.appendChild(detail);
 		}
 
 		let input: HTMLInputElement | undefined;
@@ -8910,15 +9231,6 @@ export class TurboFileEditor extends EditorPane {
 		actions.appendChild(confirm);
 		panel.appendChild(actions);
 		overlay.appendChild(panel);
-		if (isReleaseNotes) {
-			panel.addEventListener('keydown', event => {
-				if (event.key === 'Escape') {
-					event.preventDefault();
-					this.resolveDialog(undefined);
-				}
-			});
-			getWindow(panel).requestAnimationFrame(() => confirm.focus({ preventScroll: true }));
-		}
 		overlay.addEventListener('click', event => {
 			if (event.target === overlay) {
 				this.resolveDialog(undefined);
@@ -9208,8 +9520,8 @@ export class TurboFileEditor extends EditorPane {
 			state.items = [];
 			this.clearPaneSelection(side);
 		}
-		if (!options.silent) {
-			this.render();
+		if (!options.silent || pathChanged || !state.items.length) {
+			this.showPaneDirectoryActivity(side, pathChanged);
 		}
 
 		try {
@@ -9219,24 +9531,13 @@ export class TurboFileEditor extends EditorPane {
 				return;
 			}
 
-			state.path = listing.path;
-			state.items = this.sortPaneItems(side, listing.items);
-			state.error = undefined;
-			this.setDeviceRuntimeStatus(device, 'online');
-			this.rememberPaneDevicePath(side, device, listing.path);
-			this.prefetchNeighborDirectories(device, listing.path, listing.items);
-			this.clearPaneSelection(side);
-			this.statusMessage = `${device.name} 已加载 ${state.items.filter(item => !item.parent).length} 项。`;
-			this.rememberPaneDeviceSnapshot(side);
+			this.applyPaneDirectoryEntry(side, device, listing);
 		} catch (error) {
 			if (this.paneRequestSeq[side] === requestId) {
-				if (await this.recoverMissingPanePath(side, device, targetPath, error, options)) {
+				if (await this.recoverMissingPanePath(side, device, targetPath, error, options) || this.paneRequestSeq[side] !== requestId) {
 					return;
 				}
-				const message = error instanceof Error ? error.message : String(error);
-				state.error = message;
-				this.setDeviceRuntimeStatus(device, 'offline');
-				this.statusMessage = `${device.name} 目录刷新失败：${message}`;
+				this.setPaneDirectoryError(side, device, error);
 			}
 		} finally {
 			if (this.paneRequestSeq[side] === requestId) {
@@ -9257,12 +9558,9 @@ export class TurboFileEditor extends EditorPane {
 			if (cached && cached.expiresAt > now && (!loadsAttributes || this.cachedListingHasAttributes(cached))) {
 				return cached;
 			}
-			// An in-flight names-only load likewise cannot be reused when attributes are required.
-			if (!loadsAttributes) {
-				const inflight = this.paneDirectoryInflight.getReusable(cacheKey, purpose);
-				if (inflight) {
-					return inflight;
-				}
+			const inflight = this.paneDirectoryInflight.getReusable(cacheKey, loadsAttributes);
+			if (inflight) {
+				return inflight;
 			}
 		} else {
 			this.paneDirectoryCache.delete(cacheKey);
@@ -9307,7 +9605,7 @@ export class TurboFileEditor extends EditorPane {
 			}
 			return entry;
 		})();
-		this.paneDirectoryInflight.set(cacheKey, purpose, promise);
+		this.paneDirectoryInflight.set(cacheKey, loadsAttributes, promise);
 		return await promise;
 	}
 
@@ -9326,7 +9624,7 @@ export class TurboFileEditor extends EditorPane {
 		state.error = undefined;
 		state.items = [];
 		this.clearPaneSelection(side);
-		this.statusMessage = `${device.name} 鍘熺洰褰曞凡涓嶅瓨鍦紝宸茶嚜鍔ㄥ洖閫€鍒?${fallbackPaths[0]}`;
+		this.statusMessage = localize('turbofile.missingDirectory', "{0} 原目录已不存在，已返回 {1}", device.name, fallbackPaths[0]);
 		await this.refreshPane(side, { ...options, path: fallbackPaths[0], force: true });
 		return true;
 	}
@@ -9378,7 +9676,7 @@ export class TurboFileEditor extends EditorPane {
 		this.rememberPaneDevicePath(side, device, listing.path);
 		this.rememberPaneDeviceSnapshot(side);
 		this.prefetchNeighborDirectories(device, listing.path, listing.items);
-		this.statusMessage = `${device.name} 已加载 ${state.items.filter(item => !item.parent).length} 项。`;
+		this.statusMessage = `${device.name} 已加载 ${this.getPaneItemCount(side)} 项。`;
 	}
 
 	private prefetchPaneDirectory(side: 'left' | 'right', path: string | undefined, intent: 'idle' | 'hover' | 'commit' = 'idle'): void {
@@ -9396,7 +9694,7 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 		if (intent === 'hover' && this.paneSortNeedsAttributes(side)) {
-			this.prefetchPaneDirectoryNow(device, path, true);
+			this.enqueuePaneDirectoryPrefetch(device, path, true, true);
 			return;
 		}
 		this.enqueuePaneDirectoryPrefetch(device, path, intent === 'hover');
@@ -9415,12 +9713,19 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private prefetchNeighborDirectories(device: TurboFileDevice, currentPath: string, items: TurboFileFileItem[]): void {
-		const candidates = [
-			getPaneParentPath(currentPath, this.isWindowsDevice(device)),
-			...items.filter(item => item.directory && !item.parent && item.path).slice(0, PANE_DIRECTORY_PREFETCH_LIMIT).map(item => item.path)
-		].filter((path): path is string => !!path);
-		for (const path of candidates) {
-			this.enqueuePaneDirectoryPrefetch(device, path);
+		const parent = getPaneParentPath(currentPath, this.isWindowsDevice(device));
+		if (parent) {
+			this.enqueuePaneDirectoryPrefetch(device, parent);
+		}
+		let count = 0;
+		for (const item of items) {
+			if (item.directory && !item.parent && item.path) {
+				const path = item.path;
+				this.enqueuePaneDirectoryPrefetch(device, path);
+				if (++count >= PANE_DIRECTORY_PREFETCH_LIMIT) {
+					break;
+				}
+			}
 		}
 	}
 
@@ -9550,7 +9855,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 	}
 
-	private selectItem(side: 'left' | 'right', item: TurboFileFileItem, event?: MouseEvent, shouldRender = true): void {
+	private selectItem(side: 'left' | 'right', item: TurboFileFileItem, event?: MouseEvent | KeyboardEvent, shouldRender = true): void {
 		if (!item.path) {
 			return;
 		}
@@ -9594,9 +9899,9 @@ export class TurboFileEditor extends EditorPane {
 			this.setSingleSelection(side, item);
 		}
 
-		const selectedItems = this.getSelectedTransferItems(side);
-		if (selectedItems.length > 1) {
-			this.statusMessage = `${this.getSideLabel(side)}已选择 ${selectedItems.length} 项。可批量复制、剪切或删除。`;
+		const selectedCount = this.getPaneSelectedItemCount(side);
+		if (selectedCount > 1) {
+			this.statusMessage = `${this.getSideLabel(side)}已选择 ${selectedCount} 项。可批量复制、剪切或删除。`;
 		} else if (!item.parent) {
 			this.statusMessage = `${this.getSideLabel(side)}已选择：${item.name}`;
 		}
@@ -9608,24 +9913,22 @@ export class TurboFileEditor extends EditorPane {
 	private selectAllPaneItems(side: 'left' | 'right'): void {
 		this.setActiveFilePaneSide(side);
 		const state = this.paneStates[side];
-		const selectablePaths = state.items
-			.filter(item => !!item.path && !item.parent)
-			.map(item => item.path!);
-
 		state.selectedPaths.clear();
-		for (const path of selectablePaths) {
-			state.selectedPaths.add(path);
+		for (const item of state.items) {
+			if (item.path && !item.parent) {
+				state.selectedPaths.add(item.path);
+			}
 		}
 
 		const focusedPath = state.selectedPath && state.selectedPaths.has(state.selectedPath)
 			? state.selectedPath
-			: selectablePaths[0];
+			: state.selectedPaths.values().next().value;
 		state.selectedPath = focusedPath;
 		state.selectionAnchorPath = focusedPath;
-		this.statusMessage = selectablePaths.length
-			? `${this.getSideLabel(side)}已全选 ${selectablePaths.length} 项。`
+		this.statusMessage = state.selectedPaths.size
+			? `${this.getSideLabel(side)}已全选 ${state.selectedPaths.size} 项。`
 			: `${this.getSideLabel(side)}当前目录暂无可选项目。`;
-		this.render();
+		this.updateRenderedSelection(side);
 	}
 
 	private isEditableKeyboardTarget(target: EventTarget | null): boolean {
@@ -9666,7 +9969,7 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 
-		const selectedCount = this.getSelectedTransferItems(side).length;
+		const selectedCount = this.getPaneSelectedItemCount(side);
 		let selectionCount = pathbar.querySelector<HTMLElement>('.turbofile-selection-count');
 		if (selectedCount <= 1) {
 			selectionCount?.remove();
@@ -9926,7 +10229,7 @@ export class TurboFileEditor extends EditorPane {
 		task.cancelRequested = false;
 		task.transferItems = sourceItems.map(item => this.createTransferTaskItem(item));
 		task.speedSamples = [];
-		this.primeTransferTaskStrategy(task, this.localWindowsDevice, targetDevice, sourceItems);
+		this.primeTransferTaskStrategy(task, this.localWindowsDevice, targetDevice, sourceItems, transferContext.target.directoryPath);
 		if (!batch) {
 			task.retryTransfer = {
 				sourceSide: targetSide,
@@ -10038,34 +10341,29 @@ export class TurboFileEditor extends EditorPane {
 		return true;
 	}
 
-	private async pasteWindowsClipboardFiles(targetSide: 'left' | 'right'): Promise<void> {
-		const clipboardFiles = await this.sshService.readWindowsClipboardFiles();
-		if (!clipboardFiles.ok || !clipboardFiles.paths.length) {
-			this.statusMessage = '剪贴板里没有可粘贴的本地 Windows 文件或文件夹。';
-			this.render();
-			return;
-		}
-
-		const pasteKey = this.getWindowsClipboardPasteKey(targetSide, clipboardFiles.paths, clipboardFiles.operation);
+	private async pasteWindowsClipboardFiles(targetSide: 'left' | 'right', paths: readonly string[], operation: 'copy' | 'move'): Promise<void> {
+		const pasteKey = this.getWindowsClipboardPasteKey(targetSide, paths, operation);
 		if (this.windowsClipboardPasteInFlight.has(pasteKey)) {
 			return;
 		}
 
 		this.windowsClipboardPasteInFlight.add(pasteKey);
 		try {
-			await this.transferExternalPaths(targetSide, clipboardFiles.paths, clipboardFiles.operation);
+			await this.transferExternalPaths(targetSide, paths, operation);
 		} finally {
 			this.windowsClipboardPasteInFlight.delete(pasteKey);
 		}
 	}
 
 	private getWindowsClipboardPasteKey(targetSide: 'left' | 'right', paths: readonly string[], operation: 'copy' | 'move'): string {
-		const targetPath = this.paneStates[targetSide].path.toLowerCase();
+		const device = this.getPaneDevice(targetSide);
+		const path = this.paneStates[targetSide].path;
+		const targetPath = device && this.isWindowsDevice(device) ? path.toLowerCase() : path;
 		const sourcePaths = paths
 			.map(path => path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase())
 			.sort()
 			.join('\n');
-		return `${targetSide}:${targetPath}:${operation}:${sourcePaths}`;
+		return `${targetSide}:${device?.id}:${targetPath}:${operation}:${sourcePaths}`;
 	}
 
 	private copySelectedToInternalClipboard(sourceSide: 'left' | 'right', operation: 'copy' | 'move', shouldRender: boolean = true): void {
@@ -10087,7 +10385,7 @@ export class TurboFileEditor extends EditorPane {
 			sourceDevice: { ...sourceDevice },
 			sourcePath: this.paneStates[sourceSide].path,
 			items: items.map(item => ({ ...item })),
-			createdAt: Date.now()
+			marker: this.sshService.writeInternalClipboardMarker().catch(() => undefined)
 		};
 		const action = operation === 'move' ? '剪切' : '复制';
 		this.statusMessage = `已${action} ${items.length} 项，可在目标文件浏览区按 Ctrl+V 粘贴。`;
@@ -10099,11 +10397,51 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private async pasteIntoPane(targetSide: 'left' | 'right'): Promise<void> {
-		if (this.internalTransferClipboard?.items.length) {
+		const target = this.paneStates[targetSide];
+		if (target.trashMode.active || this.pendingClipboardReads.has(targetSide)) {
+			return;
+		}
+		const input = this.currentInput;
+		const deviceId = this.getPaneDevice(targetSide)?.id;
+		const path = target.path;
+		const internal = this.internalTransferClipboard;
+		this.pendingClipboardReads.add(targetSide);
+		let files: ITurboFileWindowsClipboardFilesResult;
+		let marker: string | undefined;
+		try {
+			// A quick Ctrl+V may arrive before the copy IPC completes. Only trust the in-memory
+			// selection while its unique marker still owns the Windows clipboard.
+			marker = await internal?.marker;
+			files = await this.sshService.readWindowsClipboardFiles();
+		} catch {
+			this.statusMessage = localize('turbofile.clipboardUnavailable', "无法读取剪贴板，请重新复制后再粘贴。");
+			this.refreshTaskbar();
+			return;
+		} finally {
+			this.pendingClipboardReads.delete(targetSide);
+		}
+		if (this.currentInput !== input || this.paneStates[targetSide] !== target || this.getPaneDevice(targetSide)?.id !== deviceId
+			|| target.path !== path || target.trashMode.active || this.internalTransferClipboard !== internal) {
+			this.statusMessage = localize('turbofile.pasteTargetChanged', "目录或复制内容已变化，请在目标目录重新粘贴。");
+			this.refreshTaskbar();
+			return;
+		}
+		if (marker && marker === files.internalMarker) {
 			await this.pasteInternalTransferClipboard(targetSide);
 			return;
 		}
-		await this.pasteWindowsClipboardFiles(targetSide);
+		this.internalTransferClipboard = undefined;
+		if (internal && !marker) {
+			this.statusMessage = localize('turbofile.copyMarkerFailed', "复制未完成，请重新复制文件或文件夹。");
+			this.refreshTaskbar();
+			return;
+		}
+		if (!files.ok || !files.paths.length) {
+			this.statusMessage = localize('turbofile.noClipboardFiles', "剪贴板里没有可粘贴的文件或文件夹，请重新复制。");
+			this.refreshTaskbar();
+			return;
+		}
+		await this.pasteWindowsClipboardFiles(targetSide, files.paths, files.operation);
 	}
 
 	private createSameDirectoryCopyItems(clipboard: TurboFileInternalTransferClipboard, targetSide: 'left' | 'right', targetDevice: TurboFileDevice): TurboFileFileItem[] {
@@ -10210,7 +10548,7 @@ export class TurboFileEditor extends EditorPane {
 		task.cancelRequested = false;
 		task.transferItems = sourceItems.map(item => this.createTransferTaskItem(item));
 		task.speedSamples = [];
-		this.primeTransferTaskStrategy(task, sourceDevice, targetDevice, sourceItems);
+		this.primeTransferTaskStrategy(task, sourceDevice, targetDevice, sourceItems, transferContext.target.directoryPath);
 
 		if (clipboard.operation === 'move' && this.isSameDeviceForNativeOperation(sourceDevice, targetDevice)) {
 			const moved = await this.moveInternalItemsNatively(task, sourceDevice, sourceItems, transferContext);
@@ -11344,7 +11682,7 @@ export class TurboFileEditor extends EditorPane {
 		task.cancelRequested = false;
 		task.transferItems = sourceItems.map(item => this.createTransferTaskItem(item));
 		task.speedSamples = [];
-		this.primeTransferTaskStrategy(task, sourceDevice, targetDevice, sourceItems);
+		this.primeTransferTaskStrategy(task, sourceDevice, targetDevice, sourceItems, transferContext.target.directoryPath);
 		if (!batch && operation === 'copy') {
 			task.retryTransfer = { sourceSide, targetSide, sourceItem: { ...sourceItems[0] } };
 		}
@@ -11477,7 +11815,7 @@ export class TurboFileEditor extends EditorPane {
 			if (options.task && (options.task.cancelRequested || options.task.status !== 'running')) {
 				return { ok: false, canceled: true, message: localize('turbofile.transferCanceledBeforeStart', "传输已取消，未启动文件传输。"), bytes: 0 };
 			}
-			const plannedStrategy = this.getPlannedTransferStrategy(sourceDevice, targetDevice, sourceItem);
+			const plannedStrategy = this.getPlannedTransferStrategy(sourceDevice, targetDevice, sourceItem, targetPath);
 			const activeItem = options.task?.activeTransferItemIndex !== undefined ? options.task.transferItems?.[options.task.activeTransferItemIndex] : undefined;
 			const expectedBytes = sourceItem.directory
 				? Math.max(activeItem?.totalBytes ?? 0, activeItem?.rawSize ?? 0, 0)
@@ -11539,7 +11877,7 @@ export class TurboFileEditor extends EditorPane {
 		task.transferItems = items.map(item => this.createTransferTaskItem(item));
 		task.currentTransferName = items[0]?.name;
 		task.speedSamples = [];
-		this.primeTransferTaskStrategy(task, sourceDevice, targetDevice, items);
+		this.primeTransferTaskStrategy(task, sourceDevice, targetDevice, items, transferContext.target.directoryPath);
 		const progressId = `turbofile-batch-${task.id}-${Date.now()}`;
 		task.transferSource = `${sourceDevice.name} ${transferContext.source.directoryPath}`;
 		task.transferTarget = `${targetDevice.name} ${transferContext.target.directoryPath}`;
@@ -11563,7 +11901,7 @@ export class TurboFileEditor extends EditorPane {
 				return false;
 			}
 			const expectedBytes = task.trackTotalBytes ? Math.max(0, task.totalBytes ?? 0) : 0;
-			const plannedStrategy = this.getPlannedBatchTransferStrategy(sourceDevice, targetDevice, items);
+			const plannedStrategy = this.getPlannedBatchTransferStrategy(sourceDevice, targetDevice, items, transferContext.target.directoryPath);
 			const initialStrategy = this.shouldDeferSshToSshStrategy(sourceDevice, targetDevice) ? undefined : plannedStrategy;
 			task.strategy = initialStrategy;
 			for (const transferItem of task.transferItems) {
@@ -12141,7 +12479,11 @@ export class TurboFileEditor extends EditorPane {
 	private openImageGrid(side: 'left' | 'right', selectedPath?: string, previewVisible: boolean = false, previewOrigin: 'file-list' | 'grid' = 'grid', displayMode: TurboFileImageGridDisplayMode = 'page'): void {
 		const state = this.paneStates[side];
 		this.clearImageGridThumbnailQueue();
-		this.clearImageGridPreviewPrefetchTimer();
+		// While one side is previewing, opening an image or a grid must leave that side visible.
+		const besidePreview = !!this.paneImageGridStates[this.getOppositeSide(side)]?.previewInPane;
+		if (besidePreview) {
+			displayMode = 'pane';
+		}
 		if (displayMode === 'pane') {
 			this.releaseImageGridState(this.paneImageGridStates[side]);
 		} else if (this.imageGridState?.displayMode === 'page') {
@@ -12167,7 +12509,14 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 
-		sortImageGridImages(images, this.imageGridSortKey, this.imageGridSortDescending, this.getImageGridSizeSortBasis());
+		const sizeBasis = this.getImageGridSizeSortBasis();
+		const needsAttributes = imageGridSortNeedsFileAttributes(this.imageGridSortKey, sizeBasis) && images.some(image => image.item.attrsPending);
+		// Filtering preserves the pane's order. Only name sorting uses identical tie-breaking
+		// in both views, so size, timestamp and type always retain their own comparators.
+		const sameNameOrder = this.imageGridSortKey === 'name' && state.sortKey === 'name' && (state.sortDirection === 'descending') === this.imageGridSortDescending;
+		if (!needsAttributes && !sameNameOrder) {
+			sortImageGridImages(images, this.imageGridSortKey, this.imageGridSortDescending, sizeBasis);
+		}
 		const selectedPanePaths = new Set(state.selectedPaths);
 		const selectedIndexCandidate = selectedPath
 			? images.findIndex(image => image.item.path === selectedPath)
@@ -12182,8 +12531,6 @@ export class TurboFileEditor extends EditorPane {
 		if (!selectedIndexes.size) {
 			selectedIndexes.add(selectedIndex);
 		}
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
 		const nextState: TurboFileImageGridState = {
 			side,
 			path: state.path,
@@ -12201,11 +12548,15 @@ export class TurboFileEditor extends EditorPane {
 			sortKey: this.imageGridSortKey,
 			sortDescending: this.imageGridSortDescending,
 			previewVisible,
+			previewInPane: previewVisible && besidePreview,
+			previewRequestSeq: 0,
+			previewRenderSeq: 0,
 			previewOrigin,
 			previewZoom: 1,
 			previewPanX: 0,
 			previewPanY: 0,
 			previewFitPending: true,
+			previewFitToWindow: false,
 			previewSamplingMode: this.defaultImagePreviewSamplingMode,
 			pixelInspectorVisible: false,
 			histogramVisible: false,
@@ -12215,6 +12566,9 @@ export class TurboFileEditor extends EditorPane {
 			scrollTop: 0,
 			viewportHeight: this.getImageGridDefaultViewportHeight(),
 			thumbnailLoadToken: 0,
+			thumbnailLoadLimit: new TurboFileGridLoadLimit(),
+			thumbnailWorker: new TurboFileThumbnailWorker(),
+			visibleCards: new Map(),
 			loadedThumbnailIndexes: new Set<number>(),
 			loadedPreviewIndexes: new Set<number>(),
 			scrollRaf: 0,
@@ -12222,7 +12576,10 @@ export class TurboFileEditor extends EditorPane {
 			dimensionMetadataLoaded: false,
 			dimensionMetadataGeneration: 0
 		};
-		this.imageGridState = nextState;
+		this.setActiveImageGridState(nextState);
+		if (nextState.previewInPane) {
+			this.setSingleImageGridSelection(nextState, selectedIndex);
+		}
 		if (displayMode === 'pane') {
 			this.paneImageGridStates[side] = nextState;
 		}
@@ -12234,12 +12591,15 @@ export class TurboFileEditor extends EditorPane {
 		}
 		this.statusMessage = `已展开 ${this.getSideLabel(side)} 图片：${images.length} 张。`;
 		this.render();
-		if (this.getImageGridSizeSortBasis() === 'dimensions') {
+		if (needsAttributes) {
+			this.requestImageGridSortAttributes(nextState);
+		}
+		if (sizeBasis === 'dimensions') {
 			void this.ensureImageGridDimensionMetadata(nextState);
 		}
 		if (previewVisible) {
-			this.imageGridPreviewRequestSeq++;
-			void this.ensureImageGridPreviewLoaded(nextState, selectedIndex, this.imageGridPreviewRequestSeq);
+			nextState.previewRequestSeq++;
+			void this.ensureImageGridPreviewLoaded(nextState, selectedIndex, nextState.previewRequestSeq);
 			this.scheduleImageGridPreviewNeighborsLoaded(nextState, selectedIndex);
 		}
 	}
@@ -12250,16 +12610,15 @@ export class TurboFileEditor extends EditorPane {
 		this.clearImageGridScrollTimer();
 		this.clearImageGridScrollRaf();
 		this.clearImageGridThumbnailQueue();
-		this.clearImageGridPreviewPrefetchTimer();
 		this.releaseImageGridState(state);
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
 		if (state) {
 			this.restoreFileListScrollAfterImageGrid(state.side, state.fileListScrollTop);
 		}
 		if (!state || state.displayMode === 'page') {
 			this.activePage = 'transfer';
 			this.updateTransferTabsVisibility();
+			this.notifyActivePageChanged();
+		} else if (state.previewVisible) {
 			this.notifyActivePageChanged();
 		}
 		this.imageGridState = state ? (this.paneImageGridStates[state.side] ?? this.paneImageGridStates[this.getOppositeSide(state.side)]) : undefined;
@@ -12397,14 +12756,14 @@ export class TurboFileEditor extends EditorPane {
 		const baseIndex = state.previewPendingIndex ?? state.selectedIndex;
 		const nextIndex = (baseIndex + delta + state.images.length) % state.images.length;
 		if (nextIndex === state.selectedIndex) {
-			this.imageGridPreviewRequestSeq++;
+			state.previewRequestSeq++;
 			state.previewPendingIndex = undefined;
 			state.previewPendingRequestSeq = undefined;
 			this.scheduleImageGridPreviewNeighborsLoaded(state, state.selectedIndex);
 			return;
 		}
-		this.imageGridPreviewRequestSeq++;
-		const requestSeq = this.imageGridPreviewRequestSeq;
+		state.previewRequestSeq++;
+		const requestSeq = state.previewRequestSeq;
 		state.previewPendingIndex = nextIndex;
 		state.previewPendingRequestSeq = requestSeq;
 		void this.ensureImageGridPreviewLoaded(state, nextIndex, requestSeq);
@@ -12414,7 +12773,7 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private commitImageGridPreviewIndexIfReady(state: TurboFileImageGridState, index: number, requestSeq: number): boolean {
-		if (this.getActiveImageGridPreviewState() !== state || !state.previewVisible || state.previewPendingIndex !== index || state.previewPendingRequestSeq !== requestSeq) {
+		if (!this.isImageGridSurfaceActive(state) || !state.previewVisible || state.previewPendingIndex !== index || state.previewPendingRequestSeq !== requestSeq) {
 			return false;
 		}
 		const image = state.images[index];
@@ -12429,8 +12788,7 @@ export class TurboFileEditor extends EditorPane {
 		state.previewFitPending = true;
 		state.previewPendingIndex = undefined;
 		state.previewPendingRequestSeq = undefined;
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
+		this.clearImagePreviewRender(state);
 		this.releaseImageGridImagesOutsideRange(state, this.getImageGridVirtualRange(state));
 		this.updateImagePreviewOverlay(state);
 		return true;
@@ -12450,6 +12808,12 @@ export class TurboFileEditor extends EditorPane {
 		state.selectedIndex = index;
 		state.previewOrigin = 'grid';
 		state.previewVisible = true;
+		state.previewInPane = state.displayMode === 'pane' && !!this.paneImageGridStates[this.getOppositeSide(state.side)]?.previewInPane;
+		if (state.previewInPane) {
+			this.setSingleImageGridSelection(state, index);
+		}
+		state.previewFitToWindow = false;
+		this.notifyActivePageChanged();
 		state.previewZoom = 1;
 		state.previewPanX = 0;
 		state.previewPanY = 0;
@@ -12457,12 +12821,11 @@ export class TurboFileEditor extends EditorPane {
 		state.previewSamplingMode = this.defaultImagePreviewSamplingMode;
 		state.previewPendingIndex = undefined;
 		state.previewPendingRequestSeq = undefined;
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
-		this.imageGridPreviewRequestSeq++;
+		this.clearImagePreviewRender(state);
+		state.previewRequestSeq++;
 		this.releaseImageGridImagesOutsideRange(state, this.getImageGridVirtualRange(state));
 		this.render();
-		void this.ensureImageGridPreviewLoaded(state, index, this.imageGridPreviewRequestSeq);
+		void this.ensureImageGridPreviewLoaded(state, index, state.previewRequestSeq);
 		this.scheduleImageGridPreviewNeighborsLoaded(state, index);
 		this.scheduleImageGridThumbnailsLoaded(this.getImageGridLoadIndexes(index, state.images.length), state);
 	}
@@ -12473,12 +12836,16 @@ export class TurboFileEditor extends EditorPane {
 		}
 		this.setActiveImageGridState(state);
 		if (state.previewOrigin === 'file-list') {
-			this.closeImageGridPage();
+			this.closeImageGridPage(state);
 			return;
 		}
-		this.imageGridPreviewRequestSeq++;
-		this.clearImageGridPreviewPrefetchTimer();
+		state.previewRequestSeq++;
+		this.clearImageGridPreviewPrefetchTimer(state);
 		state.previewVisible = false;
+		state.previewInPane = false;
+		state.previewOverlay = undefined;
+		state.previewFitToWindow = false;
+		this.notifyActivePageChanged();
 		state.previewZoom = 1;
 		state.previewPanX = 0;
 		state.previewPanY = 0;
@@ -12486,10 +12853,31 @@ export class TurboFileEditor extends EditorPane {
 		state.previewSamplingMode = this.defaultImagePreviewSamplingMode;
 		state.previewPendingIndex = undefined;
 		state.previewPendingRequestSeq = undefined;
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
+		this.clearImagePreviewRender(state);
 		this.releaseImageGridImagesOutsideRange(state, this.getImageGridVirtualRange(state));
 		this.render();
+	}
+
+	private imagePreviewFitLabel(state: TurboFileImageGridState): string {
+		return state.previewFitToWindow
+			? localize('turbofile.preview.cancelFit', "取消缩放以适应 (Ctrl+0)")
+			: localize('turbofile.preview.fit', "缩放以适应 (Ctrl+0)");
+	}
+
+	private setImagePreviewFit(state: TurboFileImageGridState, enabled: boolean): void {
+		state.previewFitToWindow = enabled;
+		const button = state.previewOverlay?.querySelector<HTMLButtonElement>('[data-turbofile-preview-toggle="fit-to-window"]');
+		if (button) {
+			button.classList.toggle('is-active', enabled);
+			button.setAttribute('aria-pressed', String(enabled));
+			button.title = this.imagePreviewFitLabel(state);
+			button.setAttribute('aria-label', button.title);
+		}
+	}
+
+	private toggleImagePreviewFit(state: TurboFileImageGridState): void {
+		this.setImagePreviewFit(state, !state.previewFitToWindow);
+		this.resetImagePreviewView(state);
 	}
 
 	private toggleImagePreviewPixelInspector(state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void {
@@ -12498,7 +12886,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 		this.setActiveImageGridState(state);
 		state.pixelInspectorVisible = !state.pixelInspectorVisible;
-		this.updateImagePreviewToggleButton('pixel-inspector', state.pixelInspectorVisible);
+		this.updateImagePreviewToggleButton(state, 'pixel-inspector', state.pixelInspectorVisible);
 		this.updateImagePreviewPixelInspectorInPlace(state);
 	}
 
@@ -12508,7 +12896,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 		this.setActiveImageGridState(state);
 		state.histogramVisible = !state.histogramVisible;
-		this.updateImagePreviewToggleButton('histogram', state.histogramVisible);
+		this.updateImagePreviewToggleButton(state, 'histogram', state.histogramVisible);
 		this.updateImagePreviewHistogramInPlace(state);
 	}
 
@@ -12518,12 +12906,12 @@ export class TurboFileEditor extends EditorPane {
 		}
 		this.setActiveImageGridState(state);
 		state.previewSamplingMode = state.previewSamplingMode === 'lossless' ? 'smooth' : 'lossless';
-		this.updateImagePreviewToggleButton('lossless-sampling', state.previewSamplingMode === 'lossless');
+		this.updateImagePreviewToggleButton(state, 'lossless-sampling', state.previewSamplingMode === 'lossless');
 		this.renderImagePreviewCanvas(state);
 	}
 
 	private zoomImagePreviewByOculanteStep(step: number, state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void {
-		const render = this.imagePreviewRender;
+		const render = state?.previewRender;
 		if (!state?.previewVisible || !render?.ready) {
 			return;
 		}
@@ -12537,15 +12925,21 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private setImageGridPreviewZoom(zoom: number, anchor?: { x: number; y: number }, state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void {
-		const render = this.imagePreviewRender;
+		const render = state?.previewRender;
 		if (!state?.previewVisible || !render?.ready) {
 			return;
 		}
 		this.setActiveImageGridState(state);
-		const oldScale = Math.max(IMAGE_PREVIEW_ZOOM_MIN, state.previewZoom);
-		const newScale = Math.min(IMAGE_PREVIEW_ZOOM_MAX, Math.max(IMAGE_PREVIEW_ZOOM_MIN, zoom));
+		const oldScale = state.previewZoom;
+		// Fit can exceed manual zoom limits on very small images. Zoom back gradually.
+		const minScale = Math.min(oldScale, IMAGE_PREVIEW_ZOOM_MIN);
+		const maxScale = Math.max(oldScale, IMAGE_PREVIEW_ZOOM_MAX);
+		const newScale = Math.min(maxScale, Math.max(minScale, zoom));
 		if (newScale === oldScale) {
 			return;
+		}
+		if (state.previewFitToWindow) {
+			this.setImagePreviewFit(state, false);
 		}
 		const rect = render.canvas.getBoundingClientRect();
 		const zoomAnchor = anchor ?? { x: rect.width / 2, y: rect.height / 2 };
@@ -12568,7 +12962,7 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private updateImagePreviewZoomValue(state: TurboFileImageGridState): void {
-		const controls = this.container?.querySelector<HTMLElement>('.turbofile-image-preview-zoom-controls');
+		const controls = state.previewOverlay?.querySelector<HTMLElement>('.turbofile-image-preview-zoom-controls');
 		const zoomValue = controls?.querySelector<HTMLButtonElement>('.turbofile-image-preview-zoom-value');
 		if (zoomValue) {
 			zoomValue.textContent = this.getImagePreviewZoomLabel(state);
@@ -12590,11 +12984,12 @@ export class TurboFileEditor extends EditorPane {
 		return `${Math.round(state.previewZoom * 100)}%`;
 	}
 
-	private clearImagePreviewRender(): void {
-		this.imagePreviewResizeObserver?.disconnect();
-		this.imagePreviewResizeObserver = undefined;
-		this.imagePreviewRender = undefined;
-		this.imagePreviewRenderSeq++;
+	private clearImagePreviewRender(state: TurboFileImageGridState): void {
+		state.previewAnalysis = undefined;
+		state.previewResizeObserver?.disconnect();
+		state.previewResizeObserver = undefined;
+		state.previewRender = undefined;
+		state.previewRenderSeq++;
 	}
 
 	private async downloadImageGridPreview(state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): Promise<void> {
@@ -12830,7 +13225,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 		state.renderedRange = undefined;
 		this.clearImageGridThumbnailQueue();
-		this.clearImageGridPreviewPrefetchTimer();
+		this.clearImageGridPreviewPrefetchTimer(state);
 		state.loadedThumbnailIndexes.clear();
 		state.loadedPreviewIndexes.clear();
 		for (const [index, image] of state.images.entries()) {
@@ -12845,7 +13240,7 @@ export class TurboFileEditor extends EditorPane {
 		if (nextPendingPreviewIndex >= 0) {
 			state.previewPendingIndex = nextPendingPreviewIndex;
 		} else if (state.previewPendingIndex !== undefined) {
-			this.imageGridPreviewRequestSeq++;
+			state.previewRequestSeq++;
 			state.previewPendingIndex = undefined;
 			state.previewPendingRequestSeq = undefined;
 		}
@@ -12898,6 +13293,8 @@ export class TurboFileEditor extends EditorPane {
 			state.images.splice(index, 1);
 		}
 		state.selectedIndexes.clear();
+		state.previewPendingIndex = undefined;
+		state.previewPendingRequestSeq = undefined;
 		if (state.images.length) {
 			state.selectedIndex = Math.max(0, Math.min(firstDeletedIndex, state.images.length - 1));
 			state.selectedIndexes.add(state.selectedIndex);
@@ -12912,20 +13309,26 @@ export class TurboFileEditor extends EditorPane {
 		state.previewFitPending = true;
 		state.previewSamplingMode = this.defaultImagePreviewSamplingMode;
 		state.previewVisible = keepPreviewVisible && state.images.length > 0;
+		if (keepPreviewVisible && !state.previewVisible) {
+			this.notifyActivePageChanged();
+		}
 		state.scrollTop = scrollTop;
-		this.imageGridPreviewRequestSeq++;
+		state.previewRequestSeq++;
 		state.renderedRange = undefined;
 		this.clearImageGridThumbnailQueue();
-		this.clearImageGridPreviewPrefetchTimer();
+		this.clearImageGridPreviewPrefetchTimer(state);
 		this.clearImageGridLoadedImageIndexes(state);
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
+		this.clearImagePreviewRender(state);
 		this.removePaneItemsFromState(state.side, items);
 
-		this.updateImageGridAfterLocalMutation(state);
+		if (keepPreviewVisible && !state.images.length && state.previewInPane) {
+			this.closeImageGridPage(state);
+		} else {
+			this.updateImageGridAfterLocalMutation(state);
+		}
 		const task = this.beginTask('delete', batch ? `\u5220\u9664 ${targets.length} \u5f20\u56fe\u7247` : `\u5220\u9664 ${items[0].name}`, device.name, false);
 		if (state.previewVisible) {
-			void this.ensureImageGridPreviewLoaded(state, state.selectedIndex, this.imageGridPreviewRequestSeq);
+			void this.ensureImageGridPreviewLoaded(state, state.selectedIndex, state.previewRequestSeq);
 			this.scheduleImageGridPreviewNeighborsLoaded(state, state.selectedIndex);
 			this.scheduleImageGridThumbnailsLoaded(this.getImageGridLoadIndexes(state.selectedIndex, state.images.length), state);
 		}
@@ -13002,19 +13405,21 @@ export class TurboFileEditor extends EditorPane {
 		state.previewFitPending = true;
 		state.previewSamplingMode = this.defaultImagePreviewSamplingMode;
 		state.previewVisible = state.images.length > 0;
-		this.imageGridPreviewRequestSeq++;
+		if (!state.previewVisible) {
+			this.notifyActivePageChanged();
+		}
+		state.previewRequestSeq++;
 		state.renderedRange = undefined;
 		this.clearImageGridThumbnailQueue();
-		this.clearImageGridPreviewPrefetchTimer();
+		this.clearImageGridPreviewPrefetchTimer(state);
 		this.clearImageGridLoadedImageIndexes(state);
-		this.imagePreviewAnalysis = undefined;
-		this.clearImagePreviewRender();
+		this.clearImagePreviewRender(state);
 		this.removePaneItemsFromState(state.side, [image.item]);
 
 		const task = this.beginTask('delete', `Delete ${image.item.name}`, device.name);
 		this.render();
 		if (state.previewVisible) {
-			void this.ensureImageGridPreviewLoaded(state, state.selectedIndex, this.imageGridPreviewRequestSeq);
+			void this.ensureImageGridPreviewLoaded(state, state.selectedIndex, state.previewRequestSeq);
 			this.scheduleImageGridPreviewNeighborsLoaded(state, state.selectedIndex);
 			this.scheduleImageGridThumbnailsLoaded(this.getImageGridLoadIndexes(state.selectedIndex, state.images.length), state);
 		}
@@ -13124,6 +13529,50 @@ export class TurboFileEditor extends EditorPane {
 		state.sortDescending = descending;
 		this.imageGridSortKey = key;
 		this.imageGridSortDescending = descending;
+		if (this.requestImageGridSortAttributes(state)) {
+			this.updateImageGridSortControl(state);
+			return;
+		}
+		this.resortImageGridState(state);
+		this.clearImageGridThumbnailQueue();
+		this.updateImageGridAfterSort(state);
+	}
+
+	// A fast directory listing only has sizes for rows already visited in the file list.
+	// Keep the current order until one full listing is ready, then use the latest grid sort.
+	private requestImageGridSortAttributes(state: TurboFileImageGridState): boolean {
+		if (!imageGridSortNeedsFileAttributes(state.sortKey, this.getImageGridSizeSortBasis())) {
+			return false;
+		}
+		if (state.sortAttributesLoading) {
+			return true;
+		}
+		const device = this.getPaneDevice(state.side);
+		if (!device || !state.images.some(image => image.item.attrsPending)) {
+			return false;
+		}
+		state.sortAttributesLoading = true;
+		void this.loadImageGridSortAttributes(state, device);
+		return true;
+	}
+
+	private async loadImageGridSortAttributes(state: TurboFileImageGridState, device: TurboFileDevice): Promise<void> {
+		const isCurrent = () => this.isImageGridSurfaceActive(state) && this.getPaneDevice(state.side)?.id === device.id
+			&& this.paneStates[state.side].path === state.path && imageGridSortNeedsFileAttributes(state.sortKey, this.getImageGridSizeSortBasis());
+		try {
+			const listing = await this.loadPaneDirectory(device, state.path, false, 'foreground', true);
+			if (!isCurrent()) {
+				return;
+			}
+			fillImageGridFileAttributes(state.images, listing.items);
+		} catch (error) {
+			if (!isCurrent()) {
+				return;
+			}
+			this.statusMessage = localize('turbofile.imageGridSortFailed', "无法读取完整的文件信息，已将未知项排在最后。请重新选择排序方式重试。{0}", error instanceof Error ? error.message : String(error));
+		} finally {
+			state.sortAttributesLoading = false;
+		}
 		this.resortImageGridState(state);
 		this.clearImageGridThumbnailQueue();
 		this.updateImageGridAfterSort(state);
@@ -13138,9 +13587,9 @@ export class TurboFileEditor extends EditorPane {
 		const loadedThumbnailImages = new Set(Array.from(state.loadedThumbnailIndexes, index => state.images[index]).filter((image): image is TurboFileImageGridImage => !!image));
 		const loadedPreviewImages = new Set(Array.from(state.loadedPreviewIndexes, index => state.images[index]).filter((image): image is TurboFileImageGridImage => !!image));
 		state.thumbnailLoadToken++;
-		this.clearImageGridPreviewPrefetchTimer();
+		this.clearImageGridPreviewPrefetchTimer(state);
 		if (state.previewPendingIndex !== undefined) {
-			this.imageGridPreviewRequestSeq++;
+			state.previewRequestSeq++;
 			state.previewPendingIndex = undefined;
 			state.previewPendingRequestSeq = undefined;
 		}
@@ -13228,11 +13677,29 @@ export class TurboFileEditor extends EditorPane {
 		if (!this.isImageGridSurfaceActive(state)) {
 			return;
 		}
+		const body = this.getImageGridBodyElement(state);
+		if (!body) {
+			return;
+		}
+		this.updateImageGridSortControl(state);
+		const scrollTop = body.scrollTop;
+		state.scrollTop = Math.max(0, scrollTop);
+		state.viewportHeight = body.clientHeight || state.viewportHeight;
+		this.updateImageGridVirtualSlice(state, this.getImageGridVirtualRange(state));
+		body.scrollTop = Math.min(scrollTop, body.scrollHeight);
+		state.scrollTop = body.scrollTop;
+		this.updateImageGridSelectionStatus(state);
+		if (state.previewVisible) {
+			this.updateImagePreviewOverlay(state);
+		}
+		this.scheduleImageGridVisibleLoad(state);
+	}
+
+	private updateImageGridSortControl(state: TurboFileImageGridState): void {
 		const root = this.getImageGridRootElement(state);
-		const body = root?.querySelector<HTMLElement>('.turbofile-image-page-body');
 		const label = root?.querySelector<HTMLElement>('.turbofile-image-page-sort-label');
 		const directionIcon = root?.querySelector<HTMLElement>('.turbofile-image-page-sort-direction-icon');
-		if (!root || !body || !label || !directionIcon) {
+		if (!root || !label || !directionIcon) {
 			return;
 		}
 
@@ -13253,32 +13720,20 @@ export class TurboFileEditor extends EditorPane {
 				}
 			}
 		}
-
-		const scrollTop = body.scrollTop;
-		state.scrollTop = Math.max(0, scrollTop);
-		state.viewportHeight = body.clientHeight || state.viewportHeight;
-		this.updateImageGridVirtualSlice(state, this.getImageGridVirtualRange(state));
-		body.scrollTop = Math.min(scrollTop, body.scrollHeight);
-		state.scrollTop = body.scrollTop;
-		this.updateImageGridSelectionStatus(state);
-		if (state.previewVisible) {
-			this.updateImagePreviewOverlay(state);
-		}
-		this.scheduleImageGridVisibleLoad(state);
 	}
 
 	private getImageGridSortLabel(state: TurboFileImageGridState): string {
 		return IMAGE_GRID_SORT_OPTIONS.find(option => option.key === state.sortKey)?.label ?? '名称';
 	}
 
-	private getImagePreviewCaption(state: TurboFileImageGridState): string {
-		const image = state.images[state.selectedIndex];
+	private getImagePreviewCaption(state: TurboFileImageGridState, index = state.selectedIndex): string {
+		const image = state.images[index];
 		if (!image) {
 			return '';
 		}
 		const dimensions = formatTurboFileImageDimensions(image, 'x');
 		const sizeText = dimensions ? `原图 ${dimensions}` : image.previewLoading ? '正在加载原图' : '原图';
-		return `${image.item.name} (${state.selectedIndex + 1}/${state.images.length}) | ${sizeText}`;
+		return `${image.item.name} (${index + 1}/${state.images.length}) | ${sizeText}`;
 	}
 
 	private getImageGridLoadIndexes(selectedIndex: number, total: number): number[] {
@@ -13293,7 +13748,7 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private scheduleImageGridThumbnailsLoaded(indexes: number[], state: TurboFileImageGridState | undefined = this.imageGridState): void {
-		if (!state || !indexes.length || !this.container) {
+		if (!state || state.previewInPane || !indexes.length || !this.container) {
 			return;
 		}
 		const ownerWindow = getWindow(this.container);
@@ -13307,16 +13762,16 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private scheduleImageGridPreviewNeighborsLoaded(state: TurboFileImageGridState, index: number): void {
-		this.clearImageGridPreviewPrefetchTimer();
+		this.clearImageGridPreviewPrefetchTimer(state);
 		if (!this.container || !state.images.length) {
 			return;
 		}
-		this.imageGridPreviewPrefetchTimer = setTimeout(() => {
-			this.imageGridPreviewPrefetchTimer = undefined;
+		state.previewPrefetchTimer = setTimeout(() => {
+			state.previewPrefetchTimer = undefined;
 			if (!this.isImageGridSurfaceActive(state)) {
 				return;
 			}
-			for (let offset = 1; offset <= IMAGE_GRID_PREVIEW_NEIGHBOR_COUNT; offset++) {
+			for (let offset = 1; offset <= Math.min(IMAGE_GRID_PREVIEW_NEIGHBOR_COUNT, Math.floor(state.images.length / 2)); offset++) {
 				const previous = (index - offset + state.images.length) % state.images.length;
 				const next = (index + offset) % state.images.length;
 				void this.ensureImageGridPreviewLoaded(state, previous, undefined, true);
@@ -13332,10 +13787,10 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 
-		// SSH grids load the whole visible batch in a single round trip (raw bytes, server does no image
-		// processing), so the entire page appears together instead of trickling in one card at a time.
+		// Windows hosts use the bounded per-image queue directly. A POSIX batch would just
+		// report every file as oversized and start all those requests simultaneously.
 		const device = this.getPaneDevice(state.side);
-		if (device && this.isRemoteSshImageDevice(device)) {
+		if (device && this.isRemoteSshImageDevice(device) && !this.isWindowsDevice(device)) {
 			void this.loadImageGridThumbnailsBatch(state, device, indexes);
 			return;
 		}
@@ -13370,8 +13825,7 @@ export class TurboFileEditor extends EditorPane {
 	/**
 	 * Loads all not-yet-loaded visible SSH thumbnails for the given indexes in one batched round trip
 	 * (see ITurboFileSshService.readImageBatch). Decoding happens on the client; oversized files fall
-	 * back to the per-image path. Nothing is cached — bytes become a blob URL and are released as soon
-	 * as the card scrolls away.
+	 * back to the per-image path. Thumbnail sources are released when the card scrolls away.
 	 */
 	private async loadImageGridThumbnailsBatch(state: TurboFileImageGridState, device: TurboFileDevice, indexes: number[]): Promise<void> {
 		const pending: { index: number; image: TurboFileImageGridImage; path: string; rawSize: number }[] = [];
@@ -13395,21 +13849,30 @@ export class TurboFileEditor extends EditorPane {
 
 		const token = state.thumbnailLoadToken;
 		const targetWidth = this.getImageGridThumbnailRequestWidth(state);
-		const chunks: { index: number; image: TurboFileImageGridImage; path: string; rawSize: number }[][] = [];
-		for (let offset = 0; offset < pending.length; offset += IMAGE_GRID_BATCH_CHUNK_COUNT) {
-			chunks.push(pending.slice(offset, offset + IMAGE_GRID_BATCH_CHUNK_COUNT));
-		}
+		const slots = Math.min(state.thumbnailLoadLimit.parallelism, getTurboFileGridBatchSlots(pending, this.getImageGridProcessorCount()));
+		const chunks = planTurboFileGridBatches(pending, slots);
 
 		// Process chunks in parallel (bounded) so the remote device thumbnails several streams at once.
 		// A stale token (user scrolled to a different page) stops the loop so the new page gets priority.
 		let cursor = 0;
-		const worker = async (): Promise<void> => {
-			while (cursor < chunks.length && this.isImageGridSurfaceActive(state) && state.thumbnailLoadToken === token) {
+		const worker = async (slot: number): Promise<void> => {
+			// Read the next chunk while the worker prepares the previous one. Limit this pipeline
+			// to two chunks per slot, even when a slow renderer cannot keep up with the network.
+			let previous: Promise<void>[] = [];
+			while (cursor < chunks.length && slot < state.thumbnailLoadLimit.parallelism && this.isImageGridSurfaceActive(state) && state.thumbnailLoadToken === token) {
 				const chunk = chunks[cursor++];
-				await this.loadImageGridThumbnailChunk(state, device, chunk, targetWidth, token);
+				const start = performance.now();
+				const assignments: Promise<void>[] = [];
+				await this.loadImageGridThumbnailChunk(state, device, chunk, targetWidth, token, assignments);
+				if (state.thumbnailLoadToken === token) {
+					state.thumbnailLoadLimit.observe(performance.now() - start);
+				}
+				await Promise.all(previous);
+				previous = assignments;
 			}
+			await Promise.all(previous);
 		};
-		const workers = Array.from({ length: Math.min(IMAGE_GRID_BATCH_CONCURRENCY, chunks.length) }, () => worker());
+		const workers = Array.from({ length: Math.min(slots, chunks.length) }, (_, slot) => worker(slot));
 		await Promise.all(workers);
 		// Clear the loading flag on anything left unprocessed (grid changed, or this load was superseded).
 		for (const chunk of chunks) {
@@ -13432,7 +13895,8 @@ export class TurboFileEditor extends EditorPane {
 		device: TurboFileDevice,
 		chunk: { index: number; image: TurboFileImageGridImage; path: string; rawSize: number }[],
 		targetWidth: number,
-		token: number
+		token: number,
+		assignments: Promise<void>[]
 	): Promise<void> {
 		if (!this.isImageGridSurfaceActive(state) || state.thumbnailLoadToken !== token) {
 			for (const target of chunk) {
@@ -13443,7 +13907,8 @@ export class TurboFileEditor extends EditorPane {
 		let entries: ITurboFileImageBatchEntry[] = [];
 		try {
 			const endpoint = await this.toTransferEndpoint(device, state.path ?? '/');
-			entries = await this.sshService.readImageBatch(endpoint, chunk.map(target => target.path), this.shouldUseOriginalImageGridImages() ? 0 : targetWidth);
+			const packets = await this.sshService.readImageBatch(endpoint, chunk.map(target => target.path), this.shouldUseOriginalImageGridImages() ? 0 : targetWidth, true);
+			entries = packets.map(unpackTurboFileImageBatchPacket);
 		} catch {
 			this.retryImageGridThumbnailChunkAfterTransientFailure(state, chunk, token);
 			return;
@@ -13459,8 +13924,21 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 		const byPath = new Map(entries.map(entry => [entry.path, entry]));
+		let sliceStart = performance.now();
 		for (const target of chunk) {
-			this.applyBatchedImageGridThumbnail(state, device, target, byPath.get(target.path));
+			// A slow client can spend several frames processing a whole batch of images.
+			// Let pending input and paint run, and abandon work for a superseded page.
+			if (performance.now() - sliceStart >= 8) {
+				await timeout(0);
+				if (state.thumbnailLoadToken !== token || !this.isImageGridSurfaceActive(state)) {
+					break;
+				}
+				sliceStart = performance.now();
+			}
+			const assignment = this.applyBatchedImageGridThumbnail(state, device, target, byPath.get(target.path));
+			if (assignment) {
+				assignments.push(assignment);
+			}
 		}
 	}
 
@@ -13500,9 +13978,9 @@ export class TurboFileEditor extends EditorPane {
 		device: TurboFileDevice,
 		target: { index: number; image: TurboFileImageGridImage; path: string; rawSize: number },
 		entry: ITurboFileImageBatchEntry | undefined
-	): void {
+	): Promise<void> | undefined {
 		target.image.thumbnailLoading = false;
-		const currentIndex = state.images.indexOf(target.image);
+		const currentIndex = currentImageGridIndex(state, target.image, target.index);
 		if (currentIndex < 0) {
 			return;
 		}
@@ -13511,7 +13989,8 @@ export class TurboFileEditor extends EditorPane {
 			void this.applySshThumbnailViaProtocol(state, device, currentIndex);
 			return;
 		}
-		if (!entry?.ok || !entry.content) {
+		const content = entry?.buffer?.buffer ?? entry?.content;
+		if (!entry?.ok || !content) {
 			target.image.thumbnailError = entry?.message ?? '加载失败';
 			this.updateImageGridCard(state, currentIndex);
 			return;
@@ -13520,26 +13999,36 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 		const mime = entry.mime ?? getMimeType(target.image.item.name);
-		const bytes = decodeBase64(entry.content).buffer;
 		target.image.originalWidth = entry.originalWidth ?? target.image.originalWidth;
 		target.image.originalHeight = entry.originalHeight ?? target.image.originalHeight;
 		// If the remote already downscaled (or the original was small) the bytes are tiny — show them via
 		// a native <img> directly. If they came back large (a device with no image tool streamed the raw
 		// original, e.g. an uncompressed .bmp), downscale on the client so the card holds only a small
 		// thumbnail. This keeps both fast paths and full compatibility with tool-less boards.
-		void this.assignBatchedThumbnail(state, target, bytes, mime);
+		target.image.thumbnailLoading = true;
+		return this.assignBatchedThumbnail(state, target, content, mime).finally(() => { target.image.thumbnailLoading = false; });
 	}
 
 	private async assignBatchedThumbnail(
 		state: TurboFileImageGridState,
 		target: { index: number; image: TurboFileImageGridImage; path: string; rawSize: number },
-		bytes: Uint8Array,
+		content: string | Uint8Array,
 		mime: string
 	): Promise<void> {
-		const url = !this.shouldUseOriginalImageGridImages() && bytes.byteLength > IMAGE_GRID_CLIENT_DOWNSCALE_BYTES
-			? (await this.createDownscaledThumbnailUrl(bytes, mime, this.getImageGridThumbnailRequestWidth(state))) ?? this.createBlobUrlFromBytes(bytes, mime)
-			: this.createBlobUrlFromBytes(bytes, mime);
-		const currentIndex = state.images.indexOf(target.image);
+		let url = typeof content === 'string' ? inlineGridThumbnail(content, mime) : undefined;
+		if (!url) {
+			const bytes = typeof content === 'string' ? decodeGridImage(content) : content;
+			if (!this.shouldUseOriginalImageGridImages() && bytes.byteLength > IMAGE_GRID_CLIENT_DOWNSCALE_BYTES) {
+				url = await this.createDownscaledThumbnailUrl(bytes, mime, this.getImageGridThumbnailRequestWidth(state));
+			} else if (bytes.byteLength <= IMAGE_GRID_CLIENT_DOWNSCALE_BYTES) {
+				url = await state.thumbnailWorker.createUrl(bytes, mime);
+				if (!url && !this.isImageGridSurfaceActive(state)) {
+					return;
+				}
+			}
+			url ??= this.createBlobUrlFromBytes(bytes, mime);
+		}
+		const currentIndex = currentImageGridIndex(state, target.image, target.index);
 		if (!this.isImageGridSurfaceActive(state) || currentIndex < 0 || !this.isImageGridIndexNearViewport(state, currentIndex)) {
 			this.releaseImageBlobUrl(url);
 			return;
@@ -13561,9 +14050,7 @@ export class TurboFileEditor extends EditorPane {
 		if (!ownerWindow || typeof ownerWindow.createImageBitmap !== 'function') {
 			return undefined;
 		}
-		const blobBytes = new Uint8Array(bytes.byteLength);
-		blobBytes.set(bytes);
-		const sourceBlob = new Blob([blobBytes.buffer as ArrayBuffer], { type: mime || 'application/octet-stream' });
+		const sourceBlob = createGridImageBlob(bytes, mime);
 		let bitmap: ImageBitmap | undefined;
 		try {
 			// resizeWidth keeps aspect ratio; the decode + resize run off the main thread.
@@ -13588,10 +14075,7 @@ export class TurboFileEditor extends EditorPane {
 
 	private createBlobUrlFromBytes(bytes: Uint8Array, mime: string): string | undefined {
 		try {
-			const blobBytes = new Uint8Array(bytes.byteLength);
-			blobBytes.set(bytes);
-			const blob = new Blob([blobBytes.buffer as ArrayBuffer], { type: mime || 'application/octet-stream' });
-			return URL.createObjectURL(blob);
+			return URL.createObjectURL(createGridImageBlob(bytes, mime));
 		} catch {
 			return undefined;
 		}
@@ -13604,7 +14088,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 		const requestWidth = this.getImageGridThumbnailRequestWidth(state);
 		const result = await this.createImageGridResourceUrl(device, image.item.path, createTurboFileImageGridResourceOptions(requestWidth, image.item.rawSize, image.item.rawModified));
-		const currentIndex = state.images.indexOf(image);
+		const currentIndex = currentImageGridIndex(state, image, index);
 		if (!this.isImageGridSurfaceActive(state) || currentIndex < 0 || !this.isImageGridIndexNearViewport(state, currentIndex)) {
 			if (result.url) {
 				this.releaseImageBlobUrl(result.url);
@@ -13639,23 +14123,20 @@ export class TurboFileEditor extends EditorPane {
 				return;
 			}
 			this.imageGridThumbnailQueued.delete(request.key);
-			const currentIndex = request.state.images.indexOf(request.image);
+			const currentIndex = currentImageGridIndex(request.state, request.image, request.index);
 			if (currentIndex < 0 || !this.shouldLoadImageGridThumbnail(request.state, currentIndex)) {
 				continue;
 			}
 			request.image.thumbnailLoading = true;
 			this.imageGridThumbnailLoadingCount++;
 			started++;
-			void this.runImageGridThumbnailRequest(request);
+			void this.runImageGridThumbnailRequest(request, currentIndex);
 		}
 	}
 
-	private async runImageGridThumbnailRequest(request: TurboFileImageGridThumbnailRequest): Promise<void> {
+	private async runImageGridThumbnailRequest(request: TurboFileImageGridThumbnailRequest, currentIndex: number): Promise<void> {
 		try {
-			const currentIndex = request.state.images.indexOf(request.image);
-			if (currentIndex >= 0) {
-				await this.loadImageGridThumbnail(request.state, currentIndex);
-			}
+			await this.loadImageGridThumbnail(request.state, currentIndex);
 		} finally {
 			this.imageGridThumbnailLoadingCount = Math.max(0, this.imageGridThumbnailLoadingCount - 1);
 			this.processImageGridThumbnailQueue();
@@ -13749,15 +14230,12 @@ export class TurboFileEditor extends EditorPane {
 			if (result.buffer) {
 				bytes = result.buffer.buffer;
 			} else if (result.content) {
-				bytes = decodeBase64(result.content).buffer;
+				bytes = decodeGridImage(result.content);
 			} else {
 				return undefined;
 			}
 
-			const blobBytes = new Uint8Array(bytes.byteLength);
-			blobBytes.set(bytes);
-			const blob = new Blob([blobBytes.buffer as ArrayBuffer], { type: result.mime || 'application/octet-stream' });
-			return URL.createObjectURL(blob);
+			return this.createBlobUrlFromBytes(bytes, result.mime);
 		} catch {
 			return undefined;
 		}
@@ -13774,7 +14252,7 @@ export class TurboFileEditor extends EditorPane {
 			const requestWidth = this.getImageGridThumbnailRequestWidth(state);
 			if (this.isRemoteSshImageDevice(device)) {
 				const result = await this.createImageGridResourceUrl(device, image.item.path, createTurboFileImageGridResourceOptions(requestWidth, image.item.rawSize, image.item.rawModified));
-				const currentIndex = state.images.indexOf(image);
+				const currentIndex = currentImageGridIndex(state, image, index);
 				if (!this.isImageGridSurfaceActive(state) || currentIndex < 0 || !this.isImageGridIndexNearViewport(state, currentIndex)) {
 					if (result.url) {
 						this.releaseImageBlobUrl(result.url);
@@ -13796,6 +14274,33 @@ export class TurboFileEditor extends EditorPane {
 
 			const highQuality = this.shouldUseOriginalImageGridImages();
 			const shouldReadOriginalFirst = highQuality || this.shouldUseOriginalImageGridCardSource(image.width, image.height);
+			const fastBmp = /\.bmp$/i.test(image.item.path) && image.item.rawSize <= 8 * 1024 * 1024;
+			const fastPng = /\.png$/i.test(image.item.path) && image.item.rawSize <= IMAGE_GRID_CLIENT_DOWNSCALE_BYTES;
+			if (!shouldReadOriginalFirst && !image.thumbnailDecodeFailures && (image.item.attrsPending || image.item.rawSize > 0) && (fastBmp || fastPng)) {
+				const packet = await this.sshService.readLocalGridThumbnail(image.item.path, requestWidth, image.item.attrsPending ? 0 : image.item.rawSize, !state.loadedThumbnailIndexes.size).catch(() => undefined);
+				const indexNow = currentImageGridIndex(state, image, index);
+				if (!this.isImageGridSurfaceActive(state) || indexNow < 0 || !this.isImageGridIndexNearViewport(state, indexNow) || this.shouldUseOriginalImageGridImages()) {
+					return;
+				}
+				const entry = packet && unpackTurboFileImageBatchPacket(packet);
+				if (entry?.ok && entry.path === image.item.path && (entry.mime === 'image/bmp' || entry.mime === 'image/png')) {
+					const mime = entry.mime;
+					const url = entry.content ? `data:${mime};base64,${entry.content}` : entry.buffer && this.createBlobUrlFromBytes(entry.buffer.buffer, mime);
+					if (url) {
+						this.releaseImageBlobUrl(image.thumbnailUrl);
+						image.thumbnailUrl = url;
+						image.thumbnailMime = mime;
+						image.width = entry.width ?? entry.originalWidth;
+						image.height = entry.height ?? entry.originalHeight;
+						image.originalWidth = entry.originalWidth;
+						image.originalHeight = entry.originalHeight;
+						image.thumbnailError = undefined;
+						state.loadedThumbnailIndexes.add(indexNow);
+						this.updateImageGridCard(state, indexNow);
+						return;
+					}
+				}
+			}
 			let result = shouldReadOriginalFirst
 				? await this.readImageGridImage(device, image.item.path, {
 					encoding: 'base64',
@@ -13824,7 +14329,7 @@ export class TurboFileEditor extends EditorPane {
 					sourceModified: image.item.rawModified
 				});
 			}
-			let currentIndex = state.images.indexOf(image);
+			let currentIndex = currentImageGridIndex(state, image, index);
 			if (!this.isImageGridSurfaceActive(state) || currentIndex < 0 || !this.isImageGridIndexNearViewport(state, currentIndex)) {
 				return;
 			}
@@ -13838,7 +14343,7 @@ export class TurboFileEditor extends EditorPane {
 					sourceSize: image.item.rawSize,
 					sourceModified: image.item.rawModified
 				});
-				currentIndex = state.images.indexOf(image);
+				currentIndex = currentImageGridIndex(state, image, currentIndex);
 				if (!this.isImageGridSurfaceActive(state) || currentIndex < 0 || !this.isImageGridIndexNearViewport(state, currentIndex)) {
 					return;
 				}
@@ -13847,7 +14352,7 @@ export class TurboFileEditor extends EditorPane {
 				}
 			}
 			this.releaseImageBlobUrl(image.thumbnailUrl);
-			const thumbnailUrl = result.ok ? this.createImageObjectUrl(result) : undefined;
+			const thumbnailUrl = result.ok ? inlineGridThumbnail(result.content, result.mime) ?? this.createImageObjectUrl(result) : undefined;
 			image.thumbnailContent = thumbnailUrl ? '' : result.ok ? result.content : '';
 			image.thumbnailUrl = thumbnailUrl;
 			image.thumbnailMime = result.mime || getMimeType(image.item.name);
@@ -13856,10 +14361,6 @@ export class TurboFileEditor extends EditorPane {
 			image.height = result.height ?? resolvedHeight;
 			image.originalWidth = result.originalWidth ?? image.originalWidth;
 			image.originalHeight = result.originalHeight ?? image.originalHeight;
-			currentIndex = state.images.indexOf(image);
-			if (currentIndex < 0) {
-				return;
-			}
 			if (result.ok) {
 				image.thumbnailDecodeFailures = 0;
 				state.loadedThumbnailIndexes.add(currentIndex);
@@ -13903,7 +14404,7 @@ export class TurboFileEditor extends EditorPane {
 
 		const request = this.getImagePreviewRequestSize();
 		image.previewLoading = true;
-		if (!silent && state.selectedIndex === index && (!requestSeq || requestSeq === this.imageGridPreviewRequestSeq)) {
+		if (!silent && state.selectedIndex === index && (!requestSeq || requestSeq === state.previewRequestSeq)) {
 			this.updateImagePreviewOverlay(state);
 		}
 		try {
@@ -13918,7 +14419,8 @@ export class TurboFileEditor extends EditorPane {
 				const endpoint = await this.toTransferEndpoint(device, image.item.path);
 				let entries: ITurboFileImageBatchEntry[] = [];
 				try {
-					entries = await this.sshService.readImageBatch(endpoint, [image.item.path], 0);
+					const packets = await this.sshService.readImageBatch(endpoint, [image.item.path], 0, true);
+					entries = packets.map(unpackTurboFileImageBatchPacket);
 				} catch {
 					entries = [];
 				}
@@ -13927,11 +14429,12 @@ export class TurboFileEditor extends EditorPane {
 					return;
 				}
 				const entry = entries.find(candidate => candidate.path === image.item.path) ?? entries[0];
-				if (entry?.ok && entry.content) {
+				const content = entry?.buffer?.buffer ?? entry?.content;
+				if (entry?.ok && content) {
 					const mime = entry.mime ?? getMimeType(image.item.name);
 					this.releaseImageBlobUrl(image.previewUrl);
 					image.previewContent = '';
-					image.previewUrl = this.createBlobUrlFromBytes(decodeBase64(entry.content).buffer, mime);
+					image.previewUrl = this.createBlobUrlFromBytes(typeof content === 'string' ? decodeGridImage(content) : content, mime);
 					image.previewMime = mime;
 					image.previewError = image.previewUrl ? undefined : '加载失败';
 					if (image.previewUrl) {
@@ -14004,7 +14507,10 @@ export class TurboFileEditor extends EditorPane {
 			this.scheduleImageGridPreviewNeighborsLoaded(state, index);
 			return;
 		}
-		if (!silent && state.selectedIndex === index && (!requestSeq || requestSeq === this.imageGridPreviewRequestSeq)) {
+		// A silent load may have become the active pane while it was in flight.
+		const requested = !silent && (!requestSeq || requestSeq === state.previewRequestSeq);
+		const waitingForActive = !state.previewRender && state.previewVisible;
+		if (state.selectedIndex === index && (requested || waitingForActive)) {
 			this.updateImagePreviewOverlay(state);
 			this.scheduleImageGridPreviewNeighborsLoaded(state, index);
 		}
@@ -14078,21 +14584,29 @@ export class TurboFileEditor extends EditorPane {
 		if (!this.container || !this.isImageGridSurfaceActive(state)) {
 			return;
 		}
-		const root = this.getImageGridRootElement(state);
-		const card = root?.querySelector(`.turbofile-image-page-card[data-image-index="${index}"]`) as HTMLElement | null | undefined;
-		const image = state?.images[index];
-		if (!card || !image) {
+		const image = state.images[index];
+		const card = state.visibleCards.get(image);
+		if (!card) {
 			return;
 		}
-
-		const preview = card.querySelector<HTMLElement>('.turbofile-image-page-card-preview');
-		if (!preview) {
-			return;
-		}
-		clearNode(preview);
+		const { preview, dimensions } = card;
 		const cardSize = this.getImageGridCardSize(state, image);
 		this.applyImageGridCardPreviewSize(preview, cardSize);
 		const thumbnailSrc = image.thumbnailUrl || (image.thumbnailContent ? `data:${image.thumbnailMime};base64,${image.thumbnailContent}` : '');
+		const previous = preview.firstElementChild;
+		if (dimensions) {
+			const label = this.getImageGridCardDimensionsLabel(image);
+			dimensions.textContent = label;
+			dimensions.classList.toggle('is-empty', !label);
+		}
+		// The card, its position and hover controls stay in place until the virtual slice changes.
+		// Updating the measured size of an existing image must not start a second decode.
+		if (thumbnailSrc && previous?.getAttribute('src') === thumbnailSrc) {
+			return;
+		}
+		if (previous?.tagName === 'IMG' || previous?.classList.contains('turbofile-image-page-card-placeholder')) {
+			previous.remove();
+		}
 		if (thumbnailSrc) {
 			const thumb = document.createElement('img');
 			thumb.draggable = false;
@@ -14102,13 +14616,12 @@ export class TurboFileEditor extends EditorPane {
 			thumb.addEventListener('error', () => this.handleImageGridThumbnailError(state, index));
 			thumb.src = thumbnailSrc;
 			thumb.alt = image.item.name;
-			preview.appendChild(thumb);
+			preview.prepend(thumb);
 		} else {
 			const placeholder = $('.turbofile-image-page-card-placeholder');
 			placeholder.appendChild(renderIcon(Codicon.fileMedia));
-			preview.appendChild(placeholder);
+			preview.prepend(placeholder);
 		}
-		this.appendImageGridCardChrome(preview, image, index);
 	}
 
 	private getImageGridDefaultViewportHeight(): number {
@@ -14174,14 +14687,21 @@ export class TurboFileEditor extends EditorPane {
 			return state.layoutMetrics;
 		}
 		const verticalChrome = this.getImageGridCardVerticalChrome();
+		const basePreviewHeight = this.getImageGridBasePreviewHeight(state);
+		// A source with unknown dimensions occupies the whole box. Known dimensions are clamped
+		// to that same box, so once its limits have been reached no later card can enlarge the grid.
+		const bounds = getTurboFileImageGridCardSize({}, state.thumbnailScale, baseCardWidth, basePreviewHeight, verticalChrome, IMAGE_GRID_CARD_INLINE_CHROME);
 		let cardWidth = baseCardWidth;
 		let imageWidth = IMAGE_GRID_THUMB_MIN;
-		let rowHeight = this.getImageGridBasePreviewHeight(state) + verticalChrome;
+		let rowHeight = basePreviewHeight + verticalChrome;
 		for (const image of state.images) {
-			const size = this.getImageGridCardSize(state, image);
+			const size = getTurboFileImageGridCardSize(image, state.thumbnailScale, baseCardWidth, basePreviewHeight, verticalChrome, IMAGE_GRID_CARD_INLINE_CHROME);
 			cardWidth = Math.max(cardWidth, size.cardWidth);
 			imageWidth = Math.max(imageWidth, size.imageWidth);
 			rowHeight = Math.max(rowHeight, size.rowHeight);
+			if (cardWidth >= bounds.cardWidth && imageWidth >= bounds.imageWidth && rowHeight >= bounds.rowHeight) {
+				break;
+			}
 		}
 		state.layoutMetrics = {
 			state,
@@ -14254,12 +14774,18 @@ export class TurboFileEditor extends EditorPane {
 		};
 	}
 
+	private getImageGridProcessorCount(): number {
+		return this.container?.ownerDocument.defaultView?.navigator.hardwareConcurrency || 4;
+	}
+
 	private getImageGridThumbnailParallelLimit(state: TurboFileImageGridState): number {
 		const device = this.getPaneDevice(state.side);
 		if (!device || device.id === LOCAL_WINDOWS_DEVICE_ID) {
-			return IMAGE_GRID_LOCAL_PARALLEL_LIMIT;
+			// Avoid queuing an entire screen of reads ahead of the first paint.
+			const cores = this.getImageGridProcessorCount();
+			return Math.min(state.loadedThumbnailIndexes.size ? 12 : 4, getTurboFileGridParallelism(cores, false));
 		}
-		return device.platform === 'windows' ? IMAGE_GRID_REMOTE_WINDOWS_PARALLEL_LIMIT : IMAGE_GRID_REMOTE_PARALLEL_LIMIT;
+		return Math.min(device.platform === 'windows' ? IMAGE_GRID_REMOTE_WINDOWS_PARALLEL_LIMIT : IMAGE_GRID_REMOTE_PARALLEL_LIMIT, getTurboFileGridParallelism(this.getImageGridProcessorCount(), false));
 	}
 
 	private handleImageGridScroll(body: HTMLElement, state: TurboFileImageGridState): void {
@@ -14280,7 +14806,7 @@ export class TurboFileEditor extends EditorPane {
 			if (rendered && rendered.startIndex === range.startIndex && rendered.endIndex === range.endIndex && rendered.columns === this.getImageGridEffectiveColumns(state) && rendered.total === state.images.length) {
 				return;
 			}
-			this.clearImageGridScrollTimer();
+			this.clearImageGridVisibleLoadTimer(state);
 			this.updateImageGridVirtualSlice(state, range);
 		});
 	}
@@ -14375,12 +14901,12 @@ export class TurboFileEditor extends EditorPane {
 		state.scrollRaf = 0;
 	}
 
-	private clearImageGridPreviewPrefetchTimer(): void {
-		if (!this.imageGridPreviewPrefetchTimer) {
+	private clearImageGridPreviewPrefetchTimer(state: TurboFileImageGridState): void {
+		if (!state.previewPrefetchTimer) {
 			return;
 		}
-		clearTimeout(this.imageGridPreviewPrefetchTimer);
-		this.imageGridPreviewPrefetchTimer = undefined;
+		clearTimeout(state.previewPrefetchTimer);
+		state.previewPrefetchTimer = undefined;
 	}
 
 	private getImageGridVisibleIndexes(state: TurboFileImageGridState): number[] {
@@ -14495,7 +15021,9 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 		for (const image of state.images) {
-			this.releaseImageGridImage(image);
+			if (image.thumbnailUrl || image.previewUrl || image.thumbnailContent || image.previewContent || image.previewImage) {
+				this.releaseImageGridImage(image);
+			}
 		}
 	}
 
@@ -15170,7 +15698,7 @@ export class TurboFileEditor extends EditorPane {
 		const path = this.formatPanePathForDisplay(this.paneStates[side].path, windowsPath);
 		await this.clipboardService.writeText(path);
 		this.statusMessage = `已复制当前路径：${path}`;
-		this.render();
+		this.refreshTaskbar();
 	}
 
 	private async copySelectedPath(side: 'left' | 'right'): Promise<void> {
@@ -15185,8 +15713,7 @@ export class TurboFileEditor extends EditorPane {
 		const path = this.formatPanePathForDisplay(item.path, this.isWindowsDevice(device));
 		await this.clipboardService.writeText(path);
 		this.statusMessage = `已复制路径：${path}`;
-		await this.refreshPane(side, { force: true });
-		this.render();
+		this.refreshTaskbar();
 	}
 
 	private async calculateSelectedSize(side: 'left' | 'right'): Promise<void> {
@@ -15220,46 +15747,63 @@ export class TurboFileEditor extends EditorPane {
 		}
 	}
 
-	private async searchInPane(side: 'left' | 'right'): Promise<void> {
-		const keyword = (await this.quickInputService.input({
-			title: '递归查找',
-			placeHolder: '输入文件名、目录名或关键字',
-			prompt: `搜索${this.getSideLabel(side)}当前已加载目录`
-		}))?.trim();
-		if (!keyword) {
-			return;
-		}
-
-		const normalizedKeyword = keyword.toLowerCase();
+	private async searchInPane(side: 'left' | 'right', grid = this.paneImageGridStates[side]): Promise<void> {
+		const input = this.currentInput;
 		const state = this.paneStates[side];
-		const matches = state.items.filter(item => !item.parent && item.path && item.name.toLowerCase().includes(normalizedKeyword));
-		if (!matches.length) {
-			this.statusMessage = `当前目录未找到：${keyword}`;
-			this.render();
+		const requestId = this.paneRequestSeq[side];
+		const items = grid ? grid.images.map(image => image.item) : state.items.filter(item => item.path && !item.parent);
+		const device = this.getPaneDevice(side);
+		const current = () => this.isEditorVisible && input === this.currentInput && state === this.paneStates[side] && state.deviceId === device?.id;
+		const folder = state.path;
+		const result = await pickTurboFileName(this.quickInputService, this.getSideLabel(side), items, device && folder && !state.trashMode.active ? async query => {
+			const endpoint = await this.toTransferEndpoint(device, folder);
+			return this.sshService.onDynamicDeviceSearch({ endpoint, windows: this.isWindowsDevice(device), showHidden: this.shouldShowHiddenFiles(), query });
+		} : undefined, this.cancelPaneSearch.event);
+		if (!result || !current() || requestId !== this.paneRequestSeq[side]) {
 			return;
 		}
-
-		let target = matches[0];
-		if (matches.length > 1) {
-			const device = this.getPaneDevice(side);
-			const windowsPath = !!device && this.isWindowsDevice(device);
-			const picks: Array<IQuickPickItem & { item: TurboFileFileItem }> = matches.slice(0, 80).map(item => ({
-				label: item.name,
-				description: item.directory ? '文件夹' : item.size,
-				detail: this.formatPanePathForDisplay(item.path ?? '', windowsPath),
-				item
-			}));
-			const picked = await this.quickInputService.pick(picks, {
-				title: '搜索结果',
-				placeHolder: `找到 ${matches.length} 项，选择要定位的文件或文件夹`
-			});
-			if (!picked) {
+		if (result.scope === 'recursive') {
+			if (!device || state.trashMode.active || (grid ? !this.isImageGridSurfaceActive(grid) || grid.previewVisible : this.activePage !== 'transfer' || this.paneImageGridStates[side])) {
 				return;
 			}
-			target = picked.item;
+			if (grid) {
+				this.closeImageGridPage(grid);
+			}
+			const { parent, name } = result.hit;
+			this.setActiveFilePaneSide(side);
+			await this.refreshPane(side, { path: parent, force: true });
+			if (!current() || this.paneRequestSeq[side] !== requestId + 1 || state.error || state.trashMode.active || this.activePage !== 'transfer') {
+				return;
+			}
+			const match = state.items.find(item => !item.parent && item.name === name);
+			if (match) {
+				this.revealPaneItem(side, match, localize('turbofile.itemRevealed', "已定位：{0}", name));
+				this.getPaneFileListElement(side)?.focus({ preventScroll: true });
+			} else {
+				this.statusMessage = localize('turbofile.searchItemMissing', "当前目录已找不到 {0}，文件可能已被移动或隐藏。", name);
+				this.render();
+			}
+			return;
 		}
-
-		this.revealPaneItem(side, target, `已定位：${target.name}`);
+		const picked = result.item;
+		if (grid) {
+			const index = grid.images.findIndex(image => image.item === picked);
+			const body = this.getImageGridBodyElement(grid);
+			if (index < 0 || !body || !this.isImageGridSurfaceActive(grid) || grid.previewVisible) {
+				return;
+			}
+			this.setActiveImageGridState(grid);
+			const row = Math.floor(index / this.getImageGridEffectiveColumns(grid));
+			const top = Math.max(0, row * (this.getImageGridRowHeight(grid) + IMAGE_GRID_CARD_GAP) - body.clientHeight / 3);
+			this.reflowAttachedImageGridBody(body, grid, top);
+			body.scrollTop = top;
+			this.selectImageGridItem(index);
+			body.focus({ preventScroll: true });
+		} else if (this.activePage === 'transfer' && !this.paneImageGridStates[side] && state.items.includes(picked)) {
+			this.setActiveFilePaneSide(side);
+			this.revealPaneItem(side, picked, localize('turbofile.itemRevealed', "已定位：{0}", picked.name));
+			this.getPaneFileListElement(side)?.focus({ preventScroll: true });
+		}
 	}
 
 	private revealPaneItem(side: 'left' | 'right', item: TurboFileFileItem, message: string): void {
@@ -15910,6 +16454,7 @@ export class TurboFileEditor extends EditorPane {
 			device.host,
 			String(device.port),
 			device.username,
+			device.defaultPath ?? '',
 			device.authType,
 			device.privateKeyPath ?? '',
 			device.preferredTransferProtocol,
@@ -16003,7 +16548,7 @@ export class TurboFileEditor extends EditorPane {
 			label: device.name,
 			supportsRsync: device.capabilities.rsync,
 			supportsTar: device.capabilities.tar ?? device.capabilities.archive,
-			preferredProtocol: device.preferredTransferProtocol
+			preferredProtocol: getTurboFilePathProtocol(device, path)
 		};
 	}
 
@@ -16021,6 +16566,7 @@ export class TurboFileEditor extends EditorPane {
 			host: device.host,
 			port: device.port,
 			username: device.username,
+			defaultPath: device.defaultPath,
 			password,
 			privateKey,
 			privateKeyPath: device.privateKeyPath,
@@ -16118,7 +16664,7 @@ export class TurboFileEditor extends EditorPane {
 
 	private toFileItems(device: TurboFileDevice, currentPath: string, entries: ITurboFileFileEntry[]): TurboFileFileItem[] {
 		const parentPath = getPaneParentPath(currentPath, this.isWindowsDevice(device));
-		const parent: TurboFileFileItem[] = parentPath ? [{
+		const items: TurboFileFileItem[] = parentPath ? [{
 			name: '..',
 			path: parentPath,
 			size: '',
@@ -16129,7 +16675,13 @@ export class TurboFileEditor extends EditorPane {
 			directory: true,
 			parent: true
 		}] : [];
-		return [...parent, ...entries.filter(entry => this.shouldShowHiddenFiles() || !isHiddenFileName(entry.name)).map(entry => this.toFileItem(entry))];
+		const showHidden = this.shouldShowHiddenFiles();
+		for (const entry of entries) {
+			if (showHidden || !isHiddenFileName(entry.name)) {
+				items.push(this.toFileItem(entry));
+			}
+		}
+		return items;
 	}
 
 	private toFileItem(entry: ITurboFileFileEntry): TurboFileFileItem {
@@ -16591,6 +17143,8 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private setPaneDevice(side: 'left' | 'right', device: TurboFileDevice): void {
+		this.quickLook.clear();
+		this.cancelPaneSearch.fire();
 		const state = this.paneStates[side];
 		if (state.trashMode.active) {
 			state.trashMode = leaveTurboFileTrashView();
@@ -16620,6 +17174,7 @@ export class TurboFileEditor extends EditorPane {
 		const readyCached = cached && this.paneDirectoryEntrySatisfiesSort(side, cached) ? cached : undefined;
 		state.path = targetPath;
 		state.items = this.sortPaneItems(side, readySnapshot?.items ?? readyCached?.items ?? []);
+		state.loading = !readyCached;
 		state.error = undefined;
 		this.resetPaneScroll(side);
 		if (readySnapshot) {
@@ -16754,19 +17309,19 @@ export class TurboFileEditor extends EditorPane {
 			this.appendInputField(form, 'host', 'IP / 主机名', '192.168.10.15', 'text', false, editingDevice?.host);
 			this.appendInputField(form, 'port', '端口', '22', 'number', false, String(editingDevice?.port || 22));
 			this.appendInputField(form, 'username', '用户名', 'root', 'text', false, editingDevice?.username);
-			this.appendSelectField(form, 'platform', '系统类型', [
-				['linux', 'Linux'],
-				['wsl', 'WSL'],
-				['unknown', 'Unknown']
-			], editingDevice?.platform ?? 'linux');
 			this.appendHiddenInput(form, 'authType', editingDevice?.authType ?? 'password');
-			this.appendProtocolField(form, editingDevice);
 			this.appendInputField(form, 'password', '密码', isEditing ? '留空保持原密码' : '', 'password', true);
 			if (editingDevice?.authType === 'privateKey') {
 				this.appendInputField(form, 'privateKeyPath', localize('turbofile.privateKeyPath', "私钥文件路径"), '', 'text', true, editingDevice.privateKeyPath);
 				this.appendInputField(form, 'passphrase', localize('turbofile.privateKeyPassphrase', "私钥口令"), localize('turbofile.keepPrivateKeyPassphrase', "留空保持原口令"), 'password', true);
 			}
 			this.appendInputField(form, 'defaultPath', '默认目录', '/home', 'text', true, editingDevice?.defaultPath);
+			this.appendSelectField(form, 'platform', '系统类型', [
+				['linux', 'Linux'],
+				['wsl', 'WSL'],
+				['unknown', 'Unknown']
+			], editingDevice?.platform ?? 'linux');
+			this.appendProtocolField(form, editingDevice);
 		}
 
 		const message = $('.turbofile-device-form-message');
@@ -17532,33 +18087,6 @@ function createTurboFileProviderError(message: string, code: FileSystemProviderE
 	return createFileSystemProviderError(message, code);
 }
 
-function renderTurboFileSortIcon(color?: TurboFileIconColor): SVGElement {
-	const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-	svg.setAttribute('viewBox', '0 0 16 16');
-	svg.setAttribute('aria-hidden', 'true');
-	svg.classList.add('turbofile-bi-icon');
-	if (color) {
-		svg.classList.add(`turbofile-text-${color}`);
-	}
-
-	const createPath = (d: string): SVGPathElement => {
-		const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-		path.setAttribute('d', d);
-		path.setAttribute('fill', 'none');
-		path.setAttribute('stroke', 'currentColor');
-		path.setAttribute('stroke-linecap', 'round');
-		path.setAttribute('stroke-linejoin', 'round');
-		path.setAttribute('stroke-width', '1.6');
-		return path;
-	};
-
-	svg.appendChild(createPath('M4 13V3'));
-	svg.appendChild(createPath('M1.8 5.2 4 3l2.2 2.2'));
-	svg.appendChild(createPath('M12 3v10'));
-	svg.appendChild(createPath('M9.8 10.8 12 13l2.2-2.2'));
-	return svg;
-}
-
 function renderTurboFileIcon(icon: TurboFileBootstrapIcon, color?: TurboFileIconColor): SVGElement {
 	const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
 	svg.setAttribute('viewBox', '0 0 16 16');
@@ -17570,7 +18098,13 @@ function renderTurboFileIcon(icon: TurboFileBootstrapIcon, color?: TurboFileIcon
 	for (const path of getTurboFileIconPaths(icon)) {
 		const pathElement = document.createElementNS('http://www.w3.org/2000/svg', 'path');
 		pathElement.setAttribute('d', path.d);
-		pathElement.setAttribute('fill', 'currentColor');
+		pathElement.setAttribute('fill', path.outline ? 'none' : 'currentColor');
+		if (path.outline) {
+			pathElement.setAttribute('stroke', 'currentColor');
+			pathElement.setAttribute('stroke-width', '1.25');
+			pathElement.setAttribute('stroke-linecap', 'round');
+			pathElement.setAttribute('stroke-linejoin', 'round');
+		}
 		if (path.fillRule) {
 			pathElement.setAttribute('fill-rule', path.fillRule);
 		}
@@ -17651,10 +18185,7 @@ function getTurboFileIconPaths(icon: TurboFileBootstrapIcon): TurboFileIconPath[
 				{ d: 'M0 2a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1v7.5a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 1 12.5V5a1 1 0 0 1-1-1V2zm2 3v7.5A1.5 1.5 0 0 0 3.5 14h9a1.5 1.5 0 0 0 1.5-1.5V5H2zm13-3H1v2h14V2zM5 7.5a.5.5 0 0 1 .5-.5h5a.5.5 0 0 1 0 1h-5a.5.5 0 0 1-.5-.5z' }
 			];
 		case 'arrow-clockwise':
-			return [
-				{ d: 'M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z', fillRule: 'evenodd' },
-				{ d: 'M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z' }
-			];
+			return [{ outline: true, d: 'M13.15 6.1A5.5 5.5 0 1 1 8 2.5h1.75M8 0.75l1.75 1.75L8 4.25' }];
 		case 'arrow-up-circle':
 			return [
 				{ d: 'M1 8a7 7 0 1 0 14 0A7 7 0 0 0 1 8zm15 0A8 8 0 1 1 0 8a8 8 0 0 1 16 0zm-7.5 3.5a.5.5 0 0 1-1 0V5.707L5.354 7.854a.5.5 0 1 1-.708-.708l3-3a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 5.707V11.5z', fillRule: 'evenodd' }
@@ -17726,18 +18257,13 @@ function getTurboFileIconPaths(icon: TurboFileBootstrapIcon): TurboFileIconPath[
 				{ d: 'M3.5 3.5c.828 0 1.5.672 1.5 1.5S4.328 6.5 3.5 6.5 2 5.828 2 5s.672-1.5 1.5-1.5zM6 5c0-.813-.39-1.536-.993-1.993L8 0h2L5.993 4.007C5.39 4.464 5 5.187 5 6c0 .383.085.747.238 1.073L0 12.31V14h1.69l5.237-5.238A2.985 2.985 0 0 0 8 9c.813 0 1.536-.39 1.993-.993L14 12.014V10L9.993 5.993A2.985 2.985 0 0 0 10 6c0-.813-.39-1.536-.993-1.993L14 0h-2L7.073 4.927A2.985 2.985 0 0 0 6 5zm6.5 4.5c.828 0 1.5.672 1.5 1.5s-.672 1.5-1.5 1.5S11 11.828 11 11s.672-1.5 1.5-1.5z' }
 			];
 		case 'search':
-			return [
-				{ d: 'M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001c.03.04.062.078.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1.007 1.007 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0z' }
-			];
+			return [{ outline: true, d: 'M14.5 5.9a4.9 4.9 0 1 1-9.8 0 4.9 4.9 0 1 1 9.8 0ZM6.14 9.36 1 14.5' }];
+		case 'sort':
+			return [{ outline: true, d: 'M4 13V3M1.8 5.2 4 3l2.2 2.2M12 3v10M9.8 10.8 12 13l2.2-2.2' }];
 		case 'terminal':
 			return [
 				{ d: 'M6 9a.5.5 0 0 1 .5-.5h3a.5.5 0 0 1 0 1h-3A.5.5 0 0 1 6 9zM3.854 4.146a.5.5 0 1 0-.708.708L4.793 6.5 3.146 8.146a.5.5 0 1 0 .708.708l2-2a.5.5 0 0 0 0-.708l-2-2z' },
 				{ d: 'M2 1a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2H2zm12 1a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1h12z' }
-			];
-		case 'trash':
-			return [
-				{ d: 'M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z' },
-				{ d: 'M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z', fillRule: 'evenodd' }
 			];
 	}
 }
@@ -17748,6 +18274,36 @@ function isHiddenFileName(name: string): boolean {
 
 function isImageFile(name: string): boolean {
 	return /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico|tiff?)$/i.test(name);
+}
+
+function currentImageGridIndex(state: TurboFileImageGridState, image: TurboFileImageGridImage, index: number): number {
+	// Sorting or deletion may have moved the image while its request was in flight.
+	return state.images[index] === image ? index : state.images.indexOf(image);
+}
+
+function inlineGridThumbnail(content: string, mime: string): string | undefined {
+	return content && content.length <= IMAGE_GRID_INLINE_BASE64_LIMIT && /^image\/(?:png|jpeg|webp|gif|bmp|avif)$/i.test(mime)
+		? `data:${mime};base64,${content}`
+		: undefined;
+}
+
+const gridImageDecoder: Uint8ArrayConstructor & { fromBase64?(content: string): Uint8Array } = Uint8Array;
+
+function decodeGridImage(content: string): Uint8Array {
+	if (gridImageDecoder.fromBase64) {
+		try {
+			return gridImageDecoder.fromBase64(content);
+		} catch {
+			// Keep accepting the URL-safe alphabet handled by the existing decoder.
+		}
+	}
+	return decodeBase64(content).buffer;
+}
+
+function createGridImageBlob(bytes: Uint8Array, mime: string): Blob {
+	// Blob already snapshots its input. Only shared buffers need an intermediate copy.
+	const view = bytes.buffer instanceof ArrayBuffer ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+	return new Blob([view], { type: mime || 'application/octet-stream' });
 }
 
 function sortImageGridImages(images: TurboFileImageGridImage[], key: TurboFileImageGridSortKey, descending: boolean, sizeSortBasis: TurboFileImageGridSizeSortBasis = 'file'): void {
@@ -17761,8 +18317,10 @@ function sortImageGridImages(images: TurboFileImageGridImage[], key: TurboFileIm
 		originalWidth: image.originalWidth,
 		originalHeight: image.originalHeight,
 		dimensionsKnown: isKnownImageGridDimensions(image.originalWidth, image.originalHeight)
-	})), key, descending, sizeSortBasis).map(entry => entry.image);
-	images.splice(0, images.length, ...sorted);
+	})), key, descending, sizeSortBasis);
+	for (let index = 0; index < sorted.length; index++) {
+		images[index] = sorted[index].image;
+	}
 }
 
 function isKnownImageGridDimensions(width: number | undefined, height: number | undefined): boolean {

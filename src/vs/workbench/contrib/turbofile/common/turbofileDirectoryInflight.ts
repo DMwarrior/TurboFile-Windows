@@ -6,7 +6,7 @@
 export type TurboFileDirectoryLoadPurpose = 'foreground' | 'prefetch';
 
 interface TurboFileDirectoryInflightEntry<T> {
-	readonly purpose: TurboFileDirectoryLoadPurpose;
+	readonly loadsAttributes: boolean;
 	readonly promise: Promise<T>;
 }
 
@@ -14,10 +14,9 @@ export class TurboFileDirectoryInflightTracker<T> {
 
 	private readonly entries = new Map<string, TurboFileDirectoryInflightEntry<T>>();
 
-	getReusable(key: string, purpose: TurboFileDirectoryLoadPurpose): Promise<T> | undefined {
-		void purpose;
+	getReusable(key: string, needsAttributes: boolean): Promise<T> | undefined {
 		const entry = this.entries.get(key);
-		if (!entry) {
+		if (!entry || (needsAttributes && !entry.loadsAttributes)) {
 			return undefined;
 		}
 		return entry.promise;
@@ -31,8 +30,8 @@ export class TurboFileDirectoryInflightTracker<T> {
 		return this.entries.get(key)?.promise === promise;
 	}
 
-	set(key: string, purpose: TurboFileDirectoryLoadPurpose, promise: Promise<T>): void {
-		const entry = { purpose, promise };
+	set(key: string, loadsAttributes: boolean, promise: Promise<T>): void {
+		const entry = { loadsAttributes, promise };
 		this.entries.set(key, entry);
 		void promise.then(
 			() => this.deleteIfCurrent(key, entry),

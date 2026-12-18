@@ -5,6 +5,20 @@
 
 import { ITurboFileReadImageOptions } from '../../../../platform/turbofile/common/turbofile.js';
 
+/** Place the inspector beside the pointer and flip it before it would leave the preview. */
+export function getTurboFilePixelInspectorOffset(pointer: number, extent: number, panel: number): number {
+	const gap = 16;
+	const after = pointer + gap;
+	const before = pointer - gap - panel;
+	if (after + panel <= extent) {
+		return after;
+	}
+	if (before >= 0) {
+		return before;
+	}
+	return pointer < extent / 2 ? Math.max(0, extent - panel) : 0;
+}
+
 /**
  * Sources at or below this size are previewed as the true original bytes — fast enough to stream
  * and keeps pixel-exact fidelity for the inspector/histogram.

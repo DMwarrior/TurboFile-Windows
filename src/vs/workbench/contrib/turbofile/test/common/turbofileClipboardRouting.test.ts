@@ -35,6 +35,8 @@ interface ITestKeyboardEvent {
 	ctrlKey: boolean;
 	metaKey: boolean;
 	altKey: boolean;
+	shiftKey?: boolean;
+	isComposing?: boolean;
 	defaultPrevented: boolean;
 	stopped: boolean;
 	preventDefault(): void;
@@ -70,6 +72,9 @@ interface ITestTransferContext {
 }
 
 interface IEditorHarness {
+	windowsSelection: { ok: boolean; paths: string[]; operation: 'copy' | 'move'; internalMarker?: string };
+	externalTransfers: Array<{ side: PaneSide; paths: string[]; operation: 'copy' | 'move' }>;
+	pasteIntoPane(side: PaneSide): Promise<void>;
 	isEditorVisible: boolean;
 	currentInput: object;
 	editorService: { activeEditor: object | undefined };
@@ -82,11 +87,14 @@ interface IEditorHarness {
 	container: { ownerDocument: { body: TestElement; documentElement: TestElement } };
 	devices: Record<PaneSide, ITestDevice>;
 	paneStates: Record<PaneSide, { path: string; trashMode: { active: boolean } }>;
-	paneImageGridStates: Partial<Record<PaneSide, { side: PaneSide; displayMode: 'pane'; previewVisible: false }>>;
+	paneImageGridStates: Partial<Record<PaneSide, { side: PaneSide; displayMode: 'pane'; previewVisible: boolean; previewInPane?: boolean }>>;
+	previewSteps: PaneSide[];
+	previewDeletes: PaneSide[];
 	imageGridState: IEditorHarness['paneImageGridStates'][PaneSide];
 	internalTransferClipboard: ITestClipboard | undefined;
 	selectedItems: Record<PaneSide, ITestItem[]>;
 	pastedSides: PaneSide[];
+	searchedSides: PaneSide[];
 	transfers: ITestTransferContext[];
 	renames: Array<{ source: string; target: string; progressId: string }>;
 	disposedSubscriptions: number;
@@ -99,10 +107,16 @@ interface IEditorHarness {
 }
 
 /** Replay the actual editor methods while keeping Electron, the DOM and transfer effects isolated. */
-function createEditorHarness(surface = 'active'): IEditorHarness {
+function createEditorHarness(surface = 'active', useClipboard = false): IEditorHarness {
 	const editorPath = path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts');
 	const source = ts.createSourceFile(editorPath, fs.readFileSync(editorPath, 'utf8'), ts.ScriptTarget.Latest, true);
 	const names = new Set(['handleWorkbenchKeydown', 'closeTransferProgressDialog', 'handlePaneKeyboardShortcut', 'handleImageGridKeyboardShortcut', 'isImageGridSurfaceActive', 'isKeyboardEventFromTurboFileSurface', 'getPaneSideFromElement', 'setActiveFilePaneSide', 'getClipboardShortcutKey', 'isEditableKeyboardTarget', 'copySelectedToInternalClipboard', 'pasteInternalTransferClipboard', 'createTransferContext', 'getFileContextActions', 'getPaneContextActions', 'moveInternalItemsNatively', 'renameTransferItem']);
+	names.add('getActiveImageGridPreviewState');
+	if (useClipboard) {
+		names.add('pasteIntoPane');
+		names.add('pasteWindowsClipboardFiles');
+		names.add('getWindowsClipboardPasteKey');
+	}
 	const methods: string[] = [];
 	const visit = (node: ts.Node): void => {
 		if (ts.isMethodDeclaration(node) && names.has(node.name.getText(source))) {
@@ -124,20 +138,32 @@ function createEditorHarness(surface = 'active'): IEditorHarness {
 		deletedSides = [];
 		transferProgressDialog = { value: undefined, clear: () => { this.transferProgressDialog.value = undefined; this.progressCloseCount++; } };
 		container = { ownerDocument: document, contains: target => target instanceof HTMLElement && target.surface === surface,
+			querySelectorAll: () => [],
 			querySelector: () => ({ focus: () => this.taskbarFocusCount++ }) };
 		devices = { left: { id: '62', name: '62' }, right: { id: '64', name: '64' } };
 		paneStates = { left: { path: '/source', trashMode: { active: false } }, right: { path: '/target', trashMode: { active: false } } };
 		paneImageGridStates = {};
 		selectedItems = { left: [{ name: 'a', path: '/source/a' }], right: [{ name: 'b', path: '/target/b' }] };
 		pastedSides = [];
+		searchedSides = [];
+		searchInPane(side) { this.searchedSides.push(side); }
+		pendingClipboardReads = new Set();
+		windowsClipboardPasteInFlight = new Set();
+		windowsSelection = { ok: true, paths: [], operation: 'copy', internalMarker: 'test-copy' };
+		externalTransfers = [];
 		transfers = [];
 		renames = [];
 		disposedSubscriptions = 0;
 		sshService = {
+			writeInternalClipboardMarker: async () => 'test-copy',
+			readWindowsClipboardFiles: async () => this.windowsSelection,
 			onDynamicTransferProgress: () => () => ({ dispose: () => this.disposedSubscriptions++ }),
 			renamePath: async (source, target, options) => { this.renames.push({ source: source.path, target, progressId: options.progressId }); return { ok: true }; }
 		};
-		getActiveImageGridPreviewState() { return undefined; }
+		previewSteps = [];
+		previewDeletes = [];
+		moveImageGridPreview(_delta, state) { this.previewSteps.push(state.side); }
+		deleteSelectedImageGridItems(state) { this.previewDeletes.push(state.side); }
 		getPaneDevice(side) { return this.devices[side]; }
 		getSelectedTransferItems(side) { return this.selectedItems[side]; }
 		isSameDeviceForNativeOperation(source, target) { return source.id === target.id; }
@@ -158,7 +184,8 @@ function createEditorHarness(surface = 'active'): IEditorHarness {
 		deleteSelected(side) { this.deletedSides.push(side); }
 		cancelRunningTransfers() { this.canceledTransfers++; }
 		render() { }
-		pasteIntoPane(side) { this.pastedSides.push(side); }
+		${useClipboard ? '' : 'pasteIntoPane(side) { this.pastedSides.push(side); }'}
+		async transferExternalPaths(side, paths, operation) { this.externalTransfers.push({ side, paths, operation }); }
 		copyImageGridSelectionToInternalClipboard(state, operation) { this.copySelectedToInternalClipboard(state.side, operation, false); }
 		createSameDirectoryCopyItems(clipboard) { return clipboard.items; }
 		async resolveTransferConflictItems(items) { return items; }
@@ -179,6 +206,93 @@ function keyboardEvent(key: string, target: TestElement): ITestKeyboardEvent {
 }
 
 suite('TurboFileClipboardRouting', () => {
+	test('a pane preview leaves keyboard shortcuts available to the other file list', () => {
+		const editor = createEditorHarness();
+		editor.paneImageGridStates.left = { side: 'left', displayMode: 'pane', previewVisible: true, previewInPane: true };
+		editor.imageGridState = editor.paneImageGridStates.left;
+		editor.activeFilePaneSide = 'right';
+		const list = new TestElement('active', 'right');
+		editor.handleWorkbenchKeydown(keyboardEvent('f', list));
+		editor.handleWorkbenchKeydown({ ...keyboardEvent('ArrowLeft', list), ctrlKey: false });
+		editor.handleWorkbenchKeydown({ ...keyboardEvent('Delete', list), ctrlKey: false });
+		assert.deepStrictEqual(editor.searchedSides, ['right']);
+		assert.deepStrictEqual(editor.deletedSides, ['right']);
+		assert.deepStrictEqual(editor.previewSteps, []);
+		assert.deepStrictEqual(editor.previewDeletes, []);
+	});
+
+	test('two independent previews route navigation and deletion to the focused pane', () => {
+		const editor = createEditorHarness();
+		editor.paneImageGridStates.left = { side: 'left', displayMode: 'pane', previewVisible: true, previewInPane: true };
+		editor.paneImageGridStates.right = { side: 'right', displayMode: 'pane', previewVisible: true, previewInPane: true };
+		editor.imageGridState = editor.paneImageGridStates.left;
+		for (const side of ['right', 'left'] as const) {
+			const pane = new TestElement('active', side, true);
+			editor.handleWorkbenchKeydown({ ...keyboardEvent('ArrowRight', pane), ctrlKey: false });
+			editor.handleWorkbenchKeydown({ ...keyboardEvent('Delete', pane), ctrlKey: false });
+		}
+		assert.deepStrictEqual(editor.previewSteps, ['right', 'left']);
+		assert.deepStrictEqual(editor.previewDeletes, ['right', 'left']);
+		assert.deepStrictEqual(editor.deletedSides, []);
+	});
+
+	test('Ctrl+F routes to the focused pane or remembered side after rendering, including grid focus', () => {
+		const editor = createEditorHarness();
+		const right = new TestElement('active', 'right');
+		const event = keyboardEvent('f', right);
+		editor.handleWorkbenchKeydown(event);
+		assert.ok(event.stopped && event.defaultPrevented);
+		editor.handleWorkbenchKeydown({ ...keyboardEvent('Process', editor.container.ownerDocument.body), code: 'KeyF' });
+		editor.paneImageGridStates.left = { side: 'left', displayMode: 'pane', previewVisible: false };
+		editor.handleWorkbenchKeydown(keyboardEvent('f', new TestElement('active', 'left', true)));
+		assert.deepStrictEqual(editor.searchedSides, ['right', 'right', 'left']);
+	});
+
+	test('find leaves editing, composing, workbench search and other surfaces alone', () => {
+		const editor = createEditorHarness();
+		const input = new TestElement('active', 'left');
+		input.isContentEditable = true;
+		const right = new TestElement('active', 'right');
+		for (const event of [keyboardEvent('f', input), keyboardEvent('f', new TestElement('terminal')), { ...keyboardEvent('f', right), shiftKey: true }, { ...keyboardEvent('f', right), isComposing: true }]) {
+			editor.handleWorkbenchKeydown(event);
+			assert.strictEqual(event.defaultPrevented, false);
+		}
+		assert.deepStrictEqual(editor.searchedSides, []);
+	});
+	test('a newer Windows selection replaces an old in-app cut without moving the old items', async () => {
+		const editor = createEditorHarness('active', true);
+		editor.handleWorkbenchKeydown(keyboardEvent('x', new TestElement('active', 'left')));
+		editor.windowsSelection = { ok: true, paths: ['C:/外部 文件.txt', 'C:/文件夹'], operation: 'copy' };
+		await editor.pasteIntoPane('right');
+		assert.deepStrictEqual(editor.externalTransfers, [{ side: 'right', paths: editor.windowsSelection.paths, operation: 'copy' }]);
+		assert.strictEqual(editor.internalTransferClipboard, undefined);
+		assert.strictEqual(editor.transfers.length + editor.renames.length, 0);
+	});
+
+	test('a matching marker selects the current in-app batch, a foreign marker cannot replay it', async () => {
+		const editor = createEditorHarness('active', true);
+		editor.selectedItems.right.push({ name: 'second', path: '/target/second' });
+		editor.handleWorkbenchKeydown(keyboardEvent('c', new TestElement('active', 'right')));
+		await editor.pasteIntoPane('left');
+		assert.strictEqual(editor.transfers.length, 1);
+		editor.windowsSelection.internalMarker = 'other-window';
+		await editor.pasteIntoPane('left');
+		assert.strictEqual(editor.transfers.length, 1);
+		assert.strictEqual(editor.externalTransfers.length, 0);
+	});
+
+	test('coalesces duplicate paste requests and avoids a changed target or recycle bin', async () => {
+		const editor = createEditorHarness('active', true);
+		editor.windowsSelection = { ok: true, paths: ['C:/file.txt'], operation: 'copy' };
+		await Promise.all([editor.pasteIntoPane('left'), editor.pasteIntoPane('left')]);
+		const pending = editor.pasteIntoPane('right');
+		editor.paneStates.right.path = '/changed';
+		await pending;
+		editor.paneStates.right.trashMode.active = true;
+		await editor.pasteIntoPane('right');
+		assert.deepStrictEqual(editor.externalTransfers, [{ side: 'left', paths: ['C:/file.txt'], operation: 'copy' }]);
+	});
+
 	test('focus inside the transfer progress dock does not route copy, cut, paste or Delete to file panes', () => {
 		const editor = createEditorHarness();
 		const target = new TestElement('active');

@@ -1,0 +1,510 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+dialog.turbofile-release-notes-panel {
+	--notes-bg: #fafafc;
+	--notes-layer: #fdfdfd;
+	--notes-stroke: rgb(0 0 0 / 7.5%);
+	--notes-ink: #1b1c22;
+	--notes-muted: #5b5f6d;
+	--notes-primary: #1d6978;
+	--notes-green: #1f9d55;
+	--notes-blue: #3a6fd6;
+	--notes-purple: #6a52ec;
+	--notes-amber: #c27a00;
+	--notes-ease: cubic-bezier(.2, .8, .2, 1);
+	--notes-pad: clamp(14px, 4vw, 24px);
+	position: fixed;
+	inset: 0;
+	margin: auto;
+	padding: 0;
+	box-sizing: border-box;
+	width: min(620px, 100vw - 24px);
+	max-width: none;
+	max-height: min(94vh, 100vh - 24px);
+	overflow: hidden;
+	border: 1px solid var(--notes-stroke);
+	border-radius: 8px;
+	background: var(--notes-bg);
+	color: var(--notes-ink);
+	box-shadow: 0 16px 44px #0002, 0 2px 8px #0001;
+	font: 14px/1.6 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+	user-select: text;
+	-webkit-app-region: no-drag;
+
+	&[open] {
+		display: flex;
+		flex-direction: column;
+	}
+
+	&::backdrop {
+		background: rgb(0 0 0 / 28%);
+	}
+
+	& :is(h1, h2, p, ul) {
+		margin: 0;
+		padding: 0;
+	}
+
+	& .tf-notes-reader {
+		min-height: 0;
+		overflow: hidden auto;
+		overscroll-behavior: contain;
+		overflow-wrap: anywhere;
+		padding: 24px var(--notes-pad);
+		outline: none;
+	}
+
+	& .tf-notes-reader::-webkit-scrollbar {
+		width: 6px;
+	}
+
+	& .tf-notes-reader::-webkit-scrollbar-thumb {
+		background: rgb(128 128 128 / 45%);
+		border: 1px solid transparent;
+		background-clip: padding-box;
+		border-radius: 4px;
+	}
+
+	& .tf-notes-reader::-webkit-scrollbar-thumb:hover {
+		background-color: rgb(128 128 128 / 75%);
+	}
+
+	& .tf-notes-version {
+		display: flex;
+		flex-direction: column;
+		gap: 14px;
+	}
+
+	& .tf-notes-header {
+		display: flex;
+		align-items: center;
+		gap: 14px;
+		padding-bottom: 24px;
+		border-bottom: 1px solid var(--notes-stroke);
+	}
+
+	& .tf-notes-header .turbofile-bi-icon {
+		color: #ffc107;
+		width: 40px;
+		height: 40px;
+		flex: none;
+	}
+
+	& h1 {
+		font-size: 20px;
+		font-weight: 500;
+		line-height: 1.45;
+	}
+
+	& time {
+		display: block;
+		margin-top: 2px;
+		font-size: 13px;
+		color: var(--notes-muted);
+	}
+
+	& .tf-notes-intro {
+		font-size: 15px;
+		line-height: 1.6;
+	}
+
+	& [data-kind="feature"] { --notes-color: var(--notes-green); }
+	& [data-kind="fix"] { --notes-color: var(--notes-blue); }
+	& [data-kind="improvement"] { --notes-color: var(--notes-purple); }
+	& [data-kind="performance"] { --notes-color: var(--notes-amber); }
+
+	& .tf-notes-tag {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		width: fit-content;
+		height: 22px;
+		margin-bottom: 8px;
+		padding: 0 8px;
+		border-radius: 11px;
+		font-size: 13px;
+		font-weight: 600;
+		color: color-mix(in srgb, var(--notes-color) 75%, var(--notes-ink));
+		background: color-mix(in srgb, var(--notes-color) 12%, transparent);
+	}
+
+	& .tf-notes-tag::before, & li::before {
+		content: '';
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--notes-color);
+		flex: none;
+	}
+
+	& .tf-notes-tag span {
+		font-weight: 400;
+		color: var(--notes-muted);
+	}
+
+	& ul {
+		display: grid;
+		gap: 6px;
+		list-style: none;
+	}
+
+	& li {
+		display: flex;
+		gap: 10px;
+		padding: 0 8px;
+		margin: 0 -8px;
+		border-radius: 5px;
+		color: color-mix(in srgb, var(--notes-ink) 72%, var(--notes-muted));
+		transition: color 220ms var(--notes-ease), background-color 220ms var(--notes-ease);
+	}
+
+	& li::before {
+		width: 5px;
+		height: 5px;
+		margin-top: 8px;
+		transition: box-shadow 220ms var(--notes-ease);
+	}
+
+	& strong {
+		font-weight: 600;
+	}
+
+	& li:hover {
+		color: var(--notes-ink);
+		background: color-mix(in srgb, var(--notes-color) 6%, transparent);
+	}
+
+	& li:hover::before {
+		box-shadow: 0 0 0 4px color-mix(in srgb, var(--notes-color) 13%, transparent);
+	}
+
+	& [data-kind="feature"] ul {
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+		gap: 8px;
+	}
+
+	& [data-kind="feature"] li {
+		position: relative;
+		margin: 0;
+		padding: 10px 12px;
+		border: 1px solid var(--notes-stroke);
+		border-radius: 6px;
+		background: var(--notes-layer);
+		color: var(--notes-muted);
+		font-size: 13px;
+		line-height: 1.55;
+		transition: background-color 320ms var(--notes-ease), border-color 320ms var(--notes-ease);
+	}
+
+	& [data-kind="feature"] strong {
+		display: block;
+		margin-bottom: 2px;
+		color: var(--notes-ink);
+		font-size: 14px;
+	}
+
+	& [data-kind="feature"] li::before {
+		position: absolute;
+		top: 0;
+		left: 12px;
+		width: 40px;
+		height: 2px;
+		margin: 0;
+		border-radius: 1px;
+		box-shadow: none;
+		opacity: 0;
+		transform-origin: left;
+		transform: scaleX(.3);
+		transition: opacity 320ms var(--notes-ease), transform 320ms var(--notes-ease);
+	}
+
+	& [data-kind="feature"] li:hover {
+		background: color-mix(in srgb, var(--notes-color) 7%, var(--notes-layer));
+		border-color: color-mix(in srgb, var(--notes-color) 50%, var(--notes-stroke));
+	}
+
+	& [data-kind="feature"] li:hover::before {
+		opacity: 1;
+		transform: scaleX(1);
+	}
+
+	& .tf-notes-footer {
+		display: flex;
+		flex: none;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 16px var(--notes-pad);
+		border-top: 1px solid var(--notes-stroke);
+		background: var(--notes-layer);
+	}
+
+	& button {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		min-height: 32px;
+		padding: 0 12px;
+		border: 0;
+		border-radius: 4px;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+		transition: background-color 160ms var(--notes-ease);
+	}
+
+	& button:focus-visible {
+		outline: 2px solid var(--notes-primary);
+		outline-offset: 2px;
+	}
+
+	& .tf-notes-github:hover {
+		background: var(--notes-stroke);
+	}
+
+	& .tf-notes-close {
+		min-width: min(96px, 25vw);
+		color: white;
+		background: var(--notes-primary);
+	}
+
+	& .tf-notes-close:hover {
+		background: color-mix(in srgb, var(--notes-primary) 88%, white);
+	}
+}
+
+body.turbofile-editor-theme-dark dialog.turbofile-release-notes-panel {
+	--notes-bg: #202126;
+	--notes-layer: #282a30;
+	--notes-stroke: #ffffff1a;
+	--notes-ink: #f0f1f5;
+	--notes-muted: #b3b7c5;
+	--notes-primary: #197585;
+	--notes-green: #51ce91;
+	--notes-blue: #72acf9;
+	--notes-purple: #bd9cfb;
+	--notes-amber: #eeb260;
+
+	&::backdrop {
+		background: rgb(0 0 0 / 48%);
+	}
+}
+
+dialog.tf-shortcut-guide {
+	--keys-accent: #116e80;
+	width: min(780px, 100vw - 20px);
+	max-height: min(1000px, 100vh - 28px);
+	--notes-primary: #196d7c;
+
+	& header,
+	& h2,
+	& summary,
+	& .tf-shortcut-commands > div,
+	& .tf-shortcut-row,
+	& .tf-shortcut-tip,
+	& .tf-keys {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	& header {
+		flex: none;
+		gap: 14px;
+		padding: 20px var(--notes-pad) 16px;
+		border-bottom: 1px solid var(--notes-stroke);
+	}
+
+	& h1 {
+		font-size: 22px;
+		line-height: 1.4;
+	}
+
+	& h2, & summary {
+		font: inherit;
+		font-weight: 500;
+	}
+
+	& p, & .tf-shortcut-tip, & .tf-shortcut-row {
+		font-size: 13px;
+		line-height: 1.55;
+		color: var(--notes-muted);
+	}
+
+	& header p { margin-top: 3px; }
+
+	& .tf-shortcut-badge {
+		display: grid;
+		place-items: center;
+		width: 42px;
+		height: 42px;
+		flex: none;
+		color: var(--keys-accent);
+		border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+		border-radius: 12px;
+		background: color-mix(in srgb, currentColor 9%, transparent);
+	}
+
+	& .tf-shortcut-badge .codicon { font-size: 24px; }
+
+	& .tf-shortcut-dismiss {
+		margin-left: auto;
+		width: 32px;
+		flex: none;
+		padding: 0;
+		border: 1px solid var(--notes-stroke);
+		border-bottom-color: color-mix(in srgb, var(--notes-ink) 16%, transparent);
+		background: var(--notes-layer);
+	}
+
+	& .tf-notes-reader { padding-block: 20px; }
+	& .tf-notes-footer { padding-block: 12px; align-items: center; }
+
+	& .tf-shortcut-cards, & .tf-shortcut-commands {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 10px;
+	}
+
+	& .tf-shortcut-cards section, & details {
+		border: 1px solid var(--notes-stroke);
+		background: var(--notes-layer);
+		border-radius: 8px;
+	}
+
+	& .tf-shortcut-cards section {
+		display: grid;
+		align-content: start;
+		gap: 9px;
+		padding: 12px 16px 14px;
+	}
+
+	& .tf-shortcut-cards section:last-child { grid-column: 1 / -1; }
+	& h2 .codicon, & summary .codicon:first-child { color: var(--keys-accent); }
+
+	& .tf-keys {
+		display: inline-flex;
+		gap: 5px;
+		white-space: nowrap;
+		font-size: 11px;
+		color: var(--notes-muted);
+		flex: none;
+	}
+
+	& kbd {
+		font: 12px/22px "Segoe UI", "Microsoft YaHei UI", sans-serif;
+		color: var(--notes-ink);
+		background: var(--notes-layer);
+		padding-inline: 6px;
+		min-width: 8px;
+		text-align: center;
+		border-radius: 4px;
+		border: 1px solid color-mix(in srgb, var(--notes-ink) 16%, transparent);
+		box-shadow: 0 1px 0 var(--notes-stroke);
+	}
+
+	& .tf-shortcut-operations { margin: 20px 0; }
+	& .tf-shortcut-commands {
+		margin-block: 10px;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 9px 16px;
+	}
+	& .tf-shortcut-commands .codicon { color: var(--notes-muted); }
+	& .tf-shortcut-commands .tf-keys { margin-left: auto; }
+
+	& details { overflow: hidden; }
+	& details + details { margin-top: 8px; }
+	& summary {
+		cursor: pointer;
+		padding: 9px 16px;
+		list-style: none;
+		user-select: none;
+	}
+
+	& summary:focus-visible {
+		outline: 2px solid var(--keys-accent);
+		outline-offset: -2px;
+	}
+
+	& summary:hover, & .tf-shortcut-dismiss:hover {
+		background: color-mix(in srgb, var(--notes-ink) 5%, var(--notes-layer));
+	}
+
+	& summary .codicon:last-child {
+		margin-left: auto;
+		color: var(--notes-muted);
+		transition: transform 160ms var(--notes-ease);
+	}
+
+	& details[open] summary .codicon:last-child { transform: rotate(180deg); }
+	& .tf-shortcut-row {
+		margin: 0 16px;
+		padding: 8px 0;
+		border-top: 1px solid var(--notes-stroke);
+	}
+	& .tf-shortcut-row > span:first-child { margin-right: auto; }
+	& details + .tf-shortcut-tip { margin-top: 20px; }
+	& .tf-shortcut-note { margin-top: 12px; }
+}
+
+body.turbofile-editor-theme-dark dialog.tf-shortcut-guide {
+	--keys-accent: #73cedd;
+}
+
+@media (max-width: 720px) {
+	dialog.tf-shortcut-guide .tf-shortcut-commands { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 530px) {
+	dialog.tf-shortcut-guide {
+		& .tf-shortcut-cards { grid-template-columns: 1fr; }
+		& .tf-shortcut-row { flex-wrap: wrap; }
+		& .tf-shortcut-row > span:first-child { flex-basis: 100%; }
+		& header { padding-block: 12px; }
+	}
+}
+
+@keyframes tf-notes-rise {
+	from { opacity: 0; transform: translateY(16px); }
+	to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes tf-notes-out {
+	to { opacity: 0; transform: translateY(5px) scale(.99); }
+}
+
+@keyframes tf-notes-fade {
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	dialog.turbofile-release-notes-panel {
+		animation: tf-notes-fade 160ms ease-out;
+
+		&::backdrop { animation: tf-notes-fade 160ms ease-out; }
+		&.is-closing { animation: tf-notes-out 130ms ease-in forwards; }
+		&.is-closing::backdrop { animation: tf-notes-fade 130ms ease-in reverse forwards; }
+
+		& .tf-notes-version > * {
+			animation: tf-notes-rise 560ms var(--notes-ease) backwards;
+		}
+
+		& .tf-notes-version > :nth-child(2) { animation-delay: 60ms; }
+		& .tf-notes-version > :nth-child(3) { animation-delay: 120ms; }
+		& .tf-notes-version > :nth-child(4) { animation-delay: 180ms; }
+		& .tf-notes-version > :nth-child(5) { animation-delay: 240ms; }
+		& .tf-notes-version > :nth-child(6) { animation-delay: 300ms; }
+		& .tf-notes-version > :nth-child(n+7) { animation-delay: 360ms; }
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	dialog.turbofile-release-notes-panel *, dialog.turbofile-release-notes-panel *::before {
+		transition: none !important;
+	}
+}

@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
-import { ITurboFileImageGridSortableItem, sortTurboFileImageGridItems, TurboFileImageGridSizeSortBasis, TurboFileImageGridSortKey } from '../../common/turbofileImageGridSort.js';
+import { fillImageGridFileAttributes, imageGridSortNeedsFileAttributes, ITurboFileImageGridSortableItem, sortTurboFileImageGridItems, TurboFileImageGridSizeSortBasis, TurboFileImageGridSortKey } from '../../common/turbofileImageGridSort.js';
 
 suite('TurboFileImageGridSort', () => {
 	interface TestSortableItem extends ITurboFileImageGridSortableItem {
@@ -29,6 +29,30 @@ suite('TurboFileImageGridSort', () => {
 
 	const names = (items: readonly ITurboFileImageGridSortableItem[], key: TurboFileImageGridSortKey, descending: boolean, sizeSortBasis: TurboFileImageGridSizeSortBasis = 'file'): string[] =>
 		sortTurboFileImageGridItems(items, key, descending, sizeSortBasis).map(entry => entry.name);
+
+	test('only file-size and date sorts need the full directory listing', () => {
+		assert.ok(imageGridSortNeedsFileAttributes('size', 'file'));
+		assert.ok(imageGridSortNeedsFileAttributes('date', 'dimensions'));
+		assert.ok(!imageGridSortNeedsFileAttributes('size', 'dimensions'));
+		assert.ok(!imageGridSortNeedsFileAttributes('type', 'file'));
+		assert.ok(!imageGridSortNeedsFileAttributes('name', 'file'));
+	});
+
+	test('sorts the whole grid when only visible file rows had sizes, preserving item identities', () => {
+		const row = (path: string, size?: number) => ({
+			path, attrsPending: size === undefined, rawSize: size ?? 0, rawModified: size === undefined ? 0 : 123,
+			size: size === undefined ? '' : `${size} B`, modified: size === undefined ? '' : 'today'
+		});
+		const selected = row('/large.png');
+		const images = [row('/medium.png', 200), row('/small.png'), selected, row('/gone.png')].map(item => ({ item }));
+		fillImageGridFileAttributes(images, [row('/large.png', 300), row('/small.png', 0), row('/medium.png', 500), row('/new.png', 90)]);
+		assert.strictEqual(images[2].item, selected);
+		assert.deepStrictEqual(selected, row('/large.png', 300));
+		assert.deepStrictEqual(images[3].item, row('/gone.png'));
+		const entries = images.map(({ item: file }) => item(file.path, { rawSize: file.rawSize, sizeKnown: !file.attrsPending }));
+		assert.deepStrictEqual(names(entries, 'size', true), ['/large.png', '/medium.png', '/small.png', '/gone.png']);
+		assert.deepStrictEqual(names(entries, 'size', false), ['/small.png', '/medium.png', '/large.png', '/gone.png']);
+	});
 
 	test('sorts known modified times and keeps unknown values last in both directions', () => {
 		const items = [

@@ -166,8 +166,8 @@ suite('TurboFileDirectorySessionRecovery', () => {
 		clock.restore();
 	});
 
-	test('ordinary directory errors preserve the shared session and another in-flight listing', async () => {
-		for (const message of ['Permission denied', 'No such file or directory']) {
+	test('a denied, missing or timed-out neighbor prefetch preserves the foreground read and shared session', async () => {
+		for (const message of ['Permission denied', 'No such file or directory', 'Remote directory read timed out after 8000 ms']) {
 			const service = harness();
 			const normalRead = deferred<ITurboFileDirectoryListing>();
 			service.reader = (client, remotePath) => {

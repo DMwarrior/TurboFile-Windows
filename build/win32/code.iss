@@ -18,6 +18,11 @@ OutputDir={#OutputDir}
 OutputBaseFilename={#NameShort}Setup
 Compression=lzma2/ultra64
 SolidCompression=yes
+; Use the separate compressor for the larger match search during packaging.
+; Cap the extraction dictionary at 128 MiB for lower-memory machines.
+LZMAUseSeparateProcess=yes
+LZMANumFastBytes=273
+LZMADictionarySize=131072
 AppMutex={code:GetAppMutex}
 SetupMutex={code:GetSetupMutex}
 WizardImageFile="{#RepoDir}\resources\win32\inno-big-100.bmp,{#RepoDir}\resources\win32\inno-big-125.bmp,{#RepoDir}\resources\win32\inno-big-150.bmp,{#RepoDir}\resources\win32\inno-big-175.bmp,{#RepoDir}\resources\win32\inno-big-200.bmp,{#RepoDir}\resources\win32\inno-big-225.bmp,{#RepoDir}\resources\win32\inno-big-250.bmp"

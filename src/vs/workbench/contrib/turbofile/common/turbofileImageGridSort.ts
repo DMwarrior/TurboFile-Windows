@@ -6,6 +6,39 @@
 export type TurboFileImageGridSortKey = 'name' | 'date' | 'type' | 'size';
 export type TurboFileImageGridSizeSortBasis = 'file' | 'dimensions';
 
+export function imageGridSortNeedsFileAttributes(key: TurboFileImageGridSortKey, basis: TurboFileImageGridSizeSortBasis): boolean {
+	return key === 'date' || (key === 'size' && basis === 'file');
+}
+
+interface IImageGridFileAttributes {
+	readonly path?: string;
+	readonly directory?: boolean;
+	attrsPending?: boolean;
+	rawSize: number;
+	rawModified: number;
+	size: string;
+	modified: string;
+}
+
+/** Merge only missing attributes. A directory read can finish after files have moved or disappeared. */
+export function fillImageGridFileAttributes(images: readonly { readonly item: IImageGridFileAttributes }[], listing: readonly IImageGridFileAttributes[]): void {
+	const byPath = new Map(listing.map(item => [item.path, item]));
+	for (const { item } of images) {
+		if (!item.attrsPending || !item.path) {
+			continue;
+		}
+		const source = byPath.get(item.path);
+		if (!source || source.directory || source.attrsPending) {
+			continue;
+		}
+		item.rawSize = source.rawSize;
+		item.size = source.size;
+		item.rawModified = source.rawModified;
+		item.modified = source.modified;
+		item.attrsPending = false;
+	}
+}
+
 export interface ITurboFileImageGridSortableItem {
 	readonly name: string;
 	readonly modified: number;

@@ -301,16 +301,20 @@ suite('TurboFileImageGridPane', () => {
 		assert.ok(permanentGridDelete.includes('this.permanentlyDeleteSelected(state.side)'));
 	});
 
-	test('places the per-pane recycle-bin button immediately after explicit delete', () => {
+	test('places the recycle bin before the terminal without a separate delete button', () => {
 		const editor = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts'), 'utf8');
 		const renderPane = editor.slice(editor.indexOf('private renderPane('), editor.indexOf('private renderDeviceSelect('));
-		const deleteIndex = renderPane.indexOf("'删除选中项'");
-		const recycleIndex = renderPane.indexOf('this.appendRecycleBinButton(toolbar, side);');
-		const copyPathIndex = renderPane.indexOf("'复制当前路径'");
-
-		assert.ok(deleteIndex >= 0);
-		assert.ok(deleteIndex < recycleIndex);
-		assert.ok(recycleIndex < copyPathIndex);
+		assert.ok(!renderPane.includes('this.appendToolbarButton(toolbar, Codicon.trash'));
+		const actions = [
+			'this.appendDragOperationButton(toolbar, side)', 'this.appendPaneSortButton(toolbar, side)', 'Codicon.refresh', 'Codicon.search',
+			"'复制当前路径'", "'展开图片'", "'在当前侧展开图片'", 'this.appendRecycleBinButton(toolbar, side)', "'打开终端'"
+		];
+		let previous = -1;
+		for (const action of actions) {
+			const index = renderPane.indexOf(action);
+			assert.ok(index > previous, `Missing or misplaced toolbar action: ${action}`);
+			previous = index;
+		}
 		assert.ok(editor.includes('trashMode: leaveTurboFileTrashView()'));
 	});
 
@@ -382,7 +386,7 @@ suite('TurboFileImageGridPane', () => {
 		assert.ok(editor.includes('private retryImageGridPreviewAfterDecodeFailure('));
 		assert.ok(editor.includes('image.previewDecodeFailures'));
 		assert.ok(editor.includes('this.releaseImageBlobUrl(image.previewUrl);'));
-		assert.ok(editor.includes('void this.ensureImageGridPreviewLoaded(state, index, this.imageGridPreviewRequestSeq);'));
+		assert.ok(editor.includes('void this.ensureImageGridPreviewLoaded(state, index, state.previewRequestSeq);'));
 	});
 
 	test('keeps pane preview controls bound to the preview-visible state', () => {
@@ -391,9 +395,21 @@ suite('TurboFileImageGridPane', () => {
 		assert.ok(editor.includes('private getActiveImageGridPreviewState(): TurboFileImageGridState | undefined'));
 		assert.ok(editor.includes('const previewState = this.getActiveImageGridPreviewState();'));
 		assert.ok(editor.includes('this.renderImagePreviewOverlay(previewState)'));
-		assert.ok(editor.includes('this.getActiveImageGridPreviewState() !== state'));
+		assert.ok(editor.includes('paneImageGridState.previewOverlay ?? this.renderImagePreviewOverlay(paneImageGridState)'));
+		assert.ok(editor.includes('!this.isImageGridSurfaceActive(state) || !state.previewVisible || state.previewPendingIndex !== index'));
 		assert.ok(editor.includes('private moveImageGridPreview(delta: number, state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void'));
 		assert.ok(editor.includes('private toggleImagePreviewPixelInspector(state: TurboFileImageGridState | undefined = this.getActiveImageGridPreviewState()): void'));
+	});
+
+	test('keeps fit-to-window enabled across image changes and recomputes scale on resize', () => {
+		const editor = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts'), 'utf8');
+		const navigate = editor.slice(editor.indexOf('private commitImageGridPreviewIndexIfReady('), editor.indexOf('private openImageGridPreview('));
+
+		assert.ok(editor.includes("fit.dataset.turbofilePreviewToggle = 'fit-to-window';"));
+		assert.ok(editor.includes('if (state.previewFitPending || state.previewFitToWindow)'));
+		assert.ok(editor.includes('state.previewFitToWindow ? fitScale : Math.min(fitScale, 1)'));
+		assert.ok(navigate.includes('state.previewFitPending = true;'));
+		assert.ok(!navigate.includes('state.previewFitToWindow = false;'));
 	});
 
 	test('keeps single-image preview smoothing as the default while preserving selected sampling across preview navigation', () => {
@@ -434,7 +450,7 @@ suite('TurboFileImageGridPane', () => {
 	test('loads Windows single-image previews through the same original-first options as SSH previews', () => {
 		const editor = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts'), 'utf8');
 
-		assert.ok(editor.includes("import { createTurboFileImagePreviewReadOptions } from '../common/turbofileImagePreview.js';"));
+		assert.match(editor, /import \{[^}]*\bcreateTurboFileImagePreviewReadOptions\b[^}]*\} from '\.\.\/common\/turbofileImagePreview\.js';/);
 		assert.ok(editor.includes('await this.readImageGridImage(device, image.item.path, createTurboFileImagePreviewReadOptions(image.item.rawSize, image.item.rawModified));'));
 		assert.ok(!editor.includes('width: request.width,\n\t\t\t\theight: request.height,\n\t\t\t\tquality: request.quality,\n\t\t\t\tformat: \'jpeg\','));
 	});

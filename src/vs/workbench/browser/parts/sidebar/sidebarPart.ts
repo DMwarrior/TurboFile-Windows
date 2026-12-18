@@ -35,13 +35,19 @@ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { VisibleViewContainersTracker } from '../visibleViewContainersTracker.js';
 import { Extensions } from '../../panecomposite.js';
 
+export const TURBOFILE_NAV_WIDTH = 40;
+
 export class SidebarPart extends AbstractPaneCompositePart {
 
 	static readonly activeViewletSettingsKey = 'workbench.sidebar.activeviewletid';
 
 	//#region IView
 
-	readonly minimumWidth: number = ActivitybarPart.ACTIVITYBAR_WIDTH;
+	get minimumWidth(): number {
+		return this.getContainer()?.ownerDocument.body.classList.contains('turbofile-shell')
+			? TURBOFILE_NAV_WIDTH
+			: ActivitybarPart.ACTIVITYBAR_WIDTH;
+	}
 	readonly maximumWidth: number = Number.POSITIVE_INFINITY;
 	readonly minimumHeight: number = 0;
 	readonly maximumHeight: number = Number.POSITIVE_INFINITY;

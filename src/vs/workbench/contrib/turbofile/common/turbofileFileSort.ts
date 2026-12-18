@@ -61,9 +61,7 @@ function compareNumbers(left: number, right: number): number {
 	return (left || 0) - (right || 0);
 }
 
-function compareNames(left: string, right: string): number {
-	return left.localeCompare(right, undefined, { numeric: true, sensitivity: 'base' });
-}
+const compareNames = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
 
 function getTypeSortKey(item: TurboFileSortableItem): string {
 	if (item.directory) {
