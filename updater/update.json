@@ -1,37 +1,37 @@
 {
-  "version": "2.0.0",
-  "name": "极速传 2.0.0",
-  "notes": "# 极速传 2.0.0\n\n发布日期：2026-12-18\n\nv2.0.0 带来快速预览、文件搜索、图片浏览与目录读取方面的改进。引入 Rust 加速关键处理环节，并完善 NAS 传输、Windows 粘贴及界面操作体验。\n\n- **空格快速预览** 选中文件后按空格即可快速查看图片、PDF、Word、Excel、PowerPoint、文本、音视频及压缩包等支持的内容，支持键盘切换。旧版 Office 等格式可查看文件信息或系统缩略图。\n- **快速文件搜索** Ctrl + F 支持文件名模糊匹配，可选择仅搜索当前目录或递归搜索其子目录，支持本地和远程设备。\n- **图片预览增强** 新增适应窗口缩放、单侧图片预览和独立双栏对比。RGB 检查显示像素网格，图片网格内可直接按文件大小排序。\n- **快捷键说明** 视图和帮助菜单提供快捷键说明，按功能分组展示常用操作和按键组合。\n- **Rust 加速** 使用 Rust 原生程序与 WebAssembly 优化 Windows 目录读取、文件名搜索及 BMP 缩略图处理，并保留兼容路径。\n- **图片网格加载** 优化首屏图片加载、远程批量读取及后台解码，减少重复请求和界面等待，适配低性能设备。\n- **远程目录读取** 改进远程目录超时恢复和并发控制，减少异常连接造成的目录加载失败。\n- **NAS 路径与传输** 识别 NAS SFTP 用户目录别名，复制路径时支持按配置转换，虚拟目录传输自动选择安全的 SFTP 协议。\n- **Windows 文件粘贴** 修复从 Windows 资源管理器复制文件或文件夹后无法直接粘贴到文件面板的问题。\n- **远程压缩** 服务器压缩操作默认生成 ZIP 文件，完善归档处理。\n- **界面细节** 精简文件工具栏、调整左侧栏宽度和设备表单顺序，优化浅色主题、选中配色及图片预览全屏显示。\n- **更新与安装** 更新内容弹窗仅展示本次版本，支持分类展示与平滑滚动。优化安装包压缩设置。\n\nWindows x64 安装包：`TurboFileSetup-win32-x64-2.0.0.exe`\n\n自动更新优先 Gitee 国内源，GitHub 提供完整 EXE 下载和备用源。\n\n源码与发行版：[GitHub](https://github.com/DMwarrior/TurboFile-Windows) · [Gitee](https://gitee.com/fkwarrior/TurboFile-Windows)\n",
-  "pub_date": "2026-12-18T09:26:57.807Z",
+  "version": "2.0.1",
+  "name": "极速传 2.0.1",
+  "notes": "# 极速传 2.0.1\n\n发布日期：2026-12-18\n\n## 问题修复\n\n- 修复通过快捷键或终端面板新建终端、重新展开面板后，切换传输标签页可能导致终端消失的问题。返回原标签页时恢复对应会话，手动收起的面板保持收起。\n- 单侧和双侧图片预览与全窗口预览一致，隐藏底部任务栏并释放占用的空间。关闭最后一张预览后恢复原来的任务栏设置。\r\n",
+  "pub_date": "2026-12-18T11:18:33.505Z",
   "platforms": {
     "windows-x64": {
-      "url": "https://github.com/DMwarrior/TurboFile-Windows/releases/download/v2.0.0/TurboFileSetup-win32-x64-2.0.0.exe",
-      "sha256": "2118a2831211fb4a2226c43bd63e773de567cdf9e4c972895ad323348ddb5038",
-      "size": 112978150,
+      "url": "https://github.com/DMwarrior/TurboFile-Windows/releases/download/v2.0.1/TurboFileSetup-win32-x64-2.0.1.exe",
+      "sha256": "cda54484a54ff23784cce2b618510c96ebfe441a83d22c1160ae10db2d624b17",
+      "size": 112972684,
       "parts": [
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.0/TurboFileSetup-win32-x64-2.0.0.exe.part001",
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.1/TurboFileSetup-win32-x64-2.0.1.exe.part001",
           "size": 33554432,
-          "sha256": "315519b13130aa3f0690cce2e96a340ecfaf9cfd5427d61a563ea8f5252b003e"
+          "sha256": "0c7aadd0cf9c9c8f37cce1b2631c93e995eea8467a3f422cddde1d5f0a76ba37"
         },
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.0/TurboFileSetup-win32-x64-2.0.0.exe.part002",
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.1/TurboFileSetup-win32-x64-2.0.1.exe.part002",
           "size": 33554432,
-          "sha256": "b65200843e9d628c5c9b14c7dc3d14ce5237ab3accfd937b68ee6a6944675a28"
+          "sha256": "7bc3bf201df56b5ea5310052ec7c0a1123e56692a268d84c893c6c91e88a83be"
         },
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.0/TurboFileSetup-win32-x64-2.0.0.exe.part003",
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.1/TurboFileSetup-win32-x64-2.0.1.exe.part003",
           "size": 33554432,
-          "sha256": "3690619ebd0c5cc7f4131d6f8154f1ed5e89d7111ae545eb27fc0bdc33e96ad4"
+          "sha256": "da4e22932c41e2a32aca7deb66c26bd3c190672e3bfea5b21eb1d6733adce5f8"
         },
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.0/TurboFileSetup-win32-x64-2.0.0.exe.part004",
-          "size": 12314854,
-          "sha256": "9138656f89a2c9fda8e66a0402882c932c0a8d1baec04cbc8730c221ca408993"
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.1/TurboFileSetup-win32-x64-2.0.1.exe.part004",
+          "size": 12309388,
+          "sha256": "b16edc961e3adb5da2cf8fea1aea52c87c7dd144e8db37a80875bcaa3abce72a"
         }
       ],
       "mirrors": [
-        "https://api.github.com/repos/DMwarrior/TurboFile-Windows/releases/assets/900100630"
+        "https://api.github.com/repos/DMwarrior/TurboFile-Windows/releases/assets/900496787"
       ]
     }
   }
