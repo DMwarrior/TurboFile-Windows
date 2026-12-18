@@ -1060,9 +1060,27 @@ export class TurboFileEditor extends EditorPane {
 		void this.ensureTurboFileChrome();
 		this.ensureRemoteFileSystemProvider();
 		this._register(turboFileWorkbenchBridge.onDidRunCommand(command => this.handleWorkbenchCommand(command)));
+		// New terminals from the panel's + button and keyboard shortcuts bypass openTerminal.
+		this._register(this.terminalService.onDidCreateInstance(instance => this.bindNewPanelTerminal(instance)));
+		this._register(this.terminalGroupService.onDidFocusInstance(instance => {
+			const pageId = this.currentInput?.instanceId;
+			if (pageId && !isTurboFileTerminalPanelVisibilityInProgress() && this.isCurrentTransferEditorActive() && turboFileTerminalPageByTerminalId.get(instance.instanceId) === pageId) {
+				turboFileLastActiveTerminalByPageId.set(pageId, instance.instanceId);
+				turboFileTerminalPanelHiddenByPageId.delete(pageId);
+			}
+		}));
 		this._register(this.terminalService.onDidDisposeInstance(instance => this.clearTerminalBindingForInstance(instance.instanceId)));
 		this._register(this.layoutService.onDidChangePartVisibility(event => {
-			if (event.partId === Parts.PANEL_PART && !event.visible && !this.terminalRevealInProgress && !isTurboFileTerminalPanelVisibilityInProgress()) {
+			if (event.partId !== Parts.PANEL_PART) {
+				return;
+			}
+			if (event.visible) {
+				// Ctrl+J can reopen the panel without focusing xterm.
+				const pageId = this.currentInput?.instanceId;
+				if (pageId && !isTurboFileTerminalPanelVisibilityInProgress() && this.isCurrentTransferEditorActive() && this.getBoundTerminalsForPage(pageId).length > 0) {
+					turboFileTerminalPanelHiddenByPageId.delete(pageId);
+				}
+			} else if (!this.terminalRevealInProgress && !isTurboFileTerminalPanelVisibilityInProgress()) {
 				this.rememberTerminalPanelHiddenForCurrentPage();
 				this.restoreTaskbarAfterTerminal();
 			}
@@ -4082,8 +4100,8 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	get needsNativeStatusBar(): boolean {
-		const preview = this.getActiveImageGridPreviewState();
-		return this.activePage !== 'devices' && this.activePage !== 'tasks' && this.activePage !== 'images' && (!preview || preview.previewInPane);
+		// Either pane can keep a preview open while focus moves to the other file list.
+		return this.activePage === 'settings' || (this.activePage === 'transfer' && !this.paneImageGridStates.left?.previewVisible && !this.paneImageGridStates.right?.previewVisible);
 	}
 
 	private setActivePage(page: TurboFileWorkbenchPage): void {
@@ -15939,6 +15957,19 @@ export class TurboFileEditor extends EditorPane {
 		}, 100);
 	}
 
+	private bindNewPanelTerminal(instance: ITerminalInstance): void {
+		const pageId = this.currentInput?.instanceId;
+		if (!pageId || !this.isCurrentTransferEditorActive() || this.terminalRevealInProgress || instance.target !== TerminalLocation.Panel) {
+			return;
+		}
+		const config = instance.shellLaunchConfig;
+		if (config.hideFromUser || config.isFeatureTerminal || config.attachPersistentProcess) {
+			return;
+		}
+		this.bindTerminalToPage(pageId, instance);
+		turboFileTerminalPanelHiddenByPageId.delete(pageId);
+	}
+
 	private bindTerminalToPage(pageInstanceId: string, instance: ITerminalInstance): void {
 		this.clearTerminalBindingForInstance(instance.instanceId);
 		turboFileTerminalPageByTerminalId.set(instance.instanceId, pageInstanceId);
@@ -15978,6 +16009,9 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private async revealBoundTerminalsForPage(pageInstanceId: string, activeInstance: ITerminalInstance | undefined, focus: boolean): Promise<void> {
+		if (!this.isEditorVisible || this.currentInput?.instanceId !== pageInstanceId) {
+			return;
+		}
 		// Guard the ENTIRE reveal, including the background/foreground swaps below. Moving another
 		// page's terminals to the background can momentarily hide the panel; that must never be
 		// mistaken for the user manually hiding it, otherwise this page would be remembered as
@@ -15997,6 +16031,9 @@ export class TurboFileEditor extends EditorPane {
 
 			for (const instance of pageTerminals) {
 				await this.terminalService.showBackgroundTerminal(instance, true);
+				if (!this.isEditorVisible || this.currentInput?.instanceId !== pageInstanceId) {
+					return;
+				}
 			}
 
 			const lastActiveTerminalId = turboFileLastActiveTerminalByPageId.get(pageInstanceId);
@@ -16075,7 +16112,7 @@ export class TurboFileEditor extends EditorPane {
 	private refocusTerminalAfterRender(instance: ITerminalInstance): void {
 		const targetWindow = getWindow(this.container);
 		targetWindow.requestAnimationFrame(() => {
-			if (instance.isDisposed || !this.isEditorVisible || this.activePage !== 'transfer') {
+			if (instance.isDisposed || !this.isCurrentTransferEditorActive() || turboFileTerminalPageByTerminalId.get(instance.instanceId) !== this.currentInput?.instanceId) {
 				return;
 			}
 			this.terminalService.setActiveInstance(instance);

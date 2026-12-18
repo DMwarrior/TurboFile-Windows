@@ -26,6 +26,20 @@ suite('TurboFileTerminalPanel', () => {
 		assert.ok(editor.includes('this.editorService.activeEditor === this.currentInput'));
 	});
 
+	test('tracks native panel terminals and resets hidden state after reopening', () => {
+		const editor = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts'), 'utf8');
+		const bind = editor.slice(editor.indexOf('private bindNewPanelTerminal('), editor.indexOf('private bindTerminalToPage('));
+		const visibility = editor.slice(editor.indexOf('this.layoutService.onDidChangePartVisibility'), editor.indexOf('this.workbenchThemeService.onDidColorThemeChange'));
+
+		assert.ok(editor.includes('this.terminalService.onDidCreateInstance(instance => this.bindNewPanelTerminal(instance))'));
+		assert.ok(bind.includes('instance.target !== TerminalLocation.Panel'));
+		assert.ok(bind.includes('config.hideFromUser || config.isFeatureTerminal || config.attachPersistentProcess'));
+		assert.ok(bind.includes('this.bindTerminalToPage(pageId, instance)'));
+		assert.ok(visibility.includes('if (event.visible)'));
+		assert.ok(visibility.includes('turboFileTerminalPanelHiddenByPageId.delete(pageId)'));
+		assert.ok(visibility.includes('this.rememberTerminalPanelHiddenForCurrentPage()'));
+	});
+
 	test('disposes only terminals bound to the closed transfer page', () => {
 		const editor = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts'), 'utf8');
 		const input = fs.readFileSync(path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/common/turbofileEditorInput.ts'), 'utf8');

@@ -3988,7 +3988,7 @@ body.hc-black .turbofile-live-transfer-panel {
 	min-width: 0;
 }
 
-.turbofile-workbench:has(> .turbofile-image-preview-overlay) .turbofile-taskbar {
+.turbofile-workbench:has(.turbofile-image-preview-overlay) .turbofile-taskbar {
 	display: none;
 }
 

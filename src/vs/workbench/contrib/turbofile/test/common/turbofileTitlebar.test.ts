@@ -98,7 +98,7 @@ suite('TurboFileTitlebar', () => {
 			patchesIntegratedTerminalPadding: css.includes('.part.panel.bottom .pane-body.integrated-terminal'),
 			hidesNativeStatusbar: activateShell.includes('setPartHidden(true, Parts.STATUSBAR_PART)'),
 			checksVisibleEditorGroups: activateShell.includes('this.editorService.visibleEditorPanes') && activateShell.includes('editor.needsNativeStatusBar'),
-			releasesFullPageStatusBar: editor.includes("return this.activePage !== 'devices' && this.activePage !== 'tasks' && this.activePage !== 'images' && (!preview || preview.previewInPane);"),
+			releasesFullPageStatusBar: editor.includes("this.activePage === 'transfer' && !this.paneImageGridStates.left?.previewVisible && !this.paneImageGridStates.right?.previewVisible") && css.includes('.turbofile-workbench:has(.turbofile-image-preview-overlay) .turbofile-taskbar'),
 			usesMemoryOnlyStatusbarOverride: activateShell.includes("this.configurationService.updateValue('workbench.statusBar.visible', visible, ConfigurationTarget.MEMORY)")
 		}, {
 			hasNativeTaskbarHeight: true,

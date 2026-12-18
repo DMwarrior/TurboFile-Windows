@@ -21,6 +21,17 @@ function change(kind: TurboFileChangeKind, title: string, text: string) {
 /** Match by installed version, even when the update feed is unavailable. */
 export const turboFileReleaseNotes: readonly ITurboFileRelease[] = [
 	{
+		version: '2.0.1',
+		date: '2026-12-18',
+		introduction: [
+			localize('turbofile.release201.intro', "v2.0.1 修复了终端面板意外隐藏和单侧图片预览底部留空的问题。")
+		],
+		changes: [
+			change('fix', localize('turbofile.release201.terminal.title', "终端面板"), localize('turbofile.release201.terminal', "通过快捷键或面板新建终端、重新展开面板后，切换传输标签页再返回可恢复对应终端。手动收起的面板保持收起。")),
+			change('fix', localize('turbofile.release201.preview.title', "图片预览"), localize('turbofile.release201.preview', "单侧和双侧图片预览自动隐藏底部任务栏，画面延伸至窗口底部。关闭最后一张预览后恢复原来的任务栏设置。"))
+		]
+	},
+	{
 		version: '2.0.0',
 		date: '2026-12-18',
 		introduction: [
