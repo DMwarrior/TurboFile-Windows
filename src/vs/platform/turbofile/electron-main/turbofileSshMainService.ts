@@ -47,7 +47,7 @@ import { TurboFileDirectDataError, TurboFileDirectSshRoute, TurboFileDirectUnava
 import { coordinateTurboFileDirectRouteProbe } from '../common/turbofileDirectRouteProbe.js';
 import { createTurboFileRsyncMappedGroups, createTurboFileRsyncSourceGroups } from '../common/turbofileRsyncBatchPlan.js';
 import { getRemoteDirectoryReadRetryDelay, REMOTE_DIRECTORY_READ_MAX_ATTEMPTS, shouldRetryRemoteDirectoryRead } from '../common/turbofileRemoteDirectoryRetry.js';
-import { getRemoteDirectoryFallbackPaths, isTurboFileSftpHome } from '../common/turbofileRemoteHome.js';
+import { getRemoteDirectoryFallbackPaths, isTurboFileSftpHome, resolveTurboFileSftpHomeMapper } from '../common/turbofileRemoteHome.js';
 import { createPosixNativeBatchTransferPlan, createPosixPortableBatchTransferPlan } from '../common/turbofileRemoteNativeBatchPlan.js';
 import { buildPosixHeartbeatFunction } from '../common/turbofilePosixHeartbeat.js';
 import { buildPosixMoveProgressFunction, TurboFileMoveProgressParser } from '../common/turbofileMoveProgress.js';
@@ -260,6 +260,7 @@ interface ISSHShellStream {
 }
 
 interface ISFTPWrapper {
+	mapHomePath?: (path: string) => string;
 	on(event: 'close', listener: () => void): ISFTPWrapper;
 	on(event: 'error', listener: (error: Error) => void): ISFTPWrapper;
 	readdir(path: string, callback: (err: Error | undefined, list: ISFTPFileEntry[]) => void): void;
@@ -422,6 +423,7 @@ interface ITarBatchPlan {
 type LocalParallelTarUploadResult = 'transferred' | 'insufficient-entries';
 
 interface ITransferProgressSnapshot {
+	complete?: boolean;
 	lastAt: number;
 	lastBytes: number;
 	lastTotal?: number;
@@ -646,6 +648,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	private readonly transferCancelHandlers = new Map<string, Set<() => void | Promise<void>>>();
 	private readonly transferScheduler = new TurboFileTransferScheduler();
 	private readonly sftpOperationWatchdogs = new WeakMap<ISFTPWrapper, TurboFileOperationWatchdog>();
+	private readonly nasHomes = new WeakMap<ConnectConfig, Pick<ITurboFileSshConnectionOptions, 'username' | 'defaultPath'>>();
+	private readonly sftpHomeMappers = new WeakMap<ISSHClient, Promise<ISFTPWrapper['mapHomePath']>>();
 	private readonly sshConnectionConfigs = new WeakMap<ISSHClient, ConnectConfig>();
 	private readonly sshHandshakeQueue = new TurboFileSshHandshakeQueue();
 	private readonly sftpConnectionConfigs = new WeakMap<ISFTPWrapper, ConnectConfig>();
@@ -1423,6 +1427,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				result = { ...result, strategy: progress?.strategy ?? result.strategy, bytes: Math.max(result.bytes, progress?.lastBytes ?? 0) };
 			}
 			this.recordTransferSchedulingResult(request.source, request.target, result);
+			if (result.ok && request.progressId && !this.transferProgressSnapshots.get(request.progressId)?.complete) {
+				this.fireTransferProgress(request, result.bytes, result.bytes, 'complete', 'Transfer completed.', true, { strategy: result.strategy });
+			}
 			if (!result.ok) {
 				this.fireTransferProgress(request, result.bytes, Math.max(result.bytes, request.expectedBytes ?? 0), 'transfer', result.message, true, {
 					strategy: result.strategy,
@@ -3378,7 +3385,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			}
 			this.clearTransferDataTiming(request.progressId);
 		}
-		const initialRemoteSize = await this.withDirectorySftp(request.target, async sftp => {
+		const temporaryPath = await this.withDirectorySftp(request.target, async sftp => {
 			this.throwIfTransferCanceled(request.progressId);
 			if (recursive) {
 				await this.withDirectorySshClient(request.target, client => this.execRemote(client, `${buildPortablePosixRm(request.target.path, true)} && ${buildPortablePosixMkdir(request.target.path)}`, { progressId: request.progressId }), request.progressId).catch(async () => {
@@ -3386,13 +3393,38 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				});
 			} else {
 				await this.ensureRemoteDirectory(sftp, getRemoteParentPath(request.target.path));
+				if (sftp.mapHomePath && sftp.mapHomePath(request.target.path) !== request.target.path) {
+					// SCP writes in the shell namespace. Only replace the original after verifying the SFTP view.
+					await this.getRemoteFileForReplacement(sftp, request.target.path);
+					return joinRemotePath(getRemoteParentPath(request.target.path), `.turbofile-${randomUUID()}.part`);
+				}
 				await this.unlinkRemote(sftp, request.target.path).catch(() => undefined);
 			}
-			return 0;
+			return undefined;
 		}, request.progressId);
-		if (canUseNativeOpenSshScpCommand(request.target.connection)) {
+		if (!temporaryPath) {
+			await this.sendLocalScpPath(request, request.target.connection, request.target.path, recursive, bytes, onProgress);
+			return;
+		}
+		try {
+			await this.sendLocalScpPath(request, request.target.connection, temporaryPath, false, bytes, onProgress);
+			await this.withDirectorySftp(request.target, async sftp => {
+				const uploaded = await this.remoteLstat(sftp, temporaryPath);
+				if (!uploaded.isFile() || uploaded.size !== localStat.size) {
+					throw new Error('SCP upload size mismatch.');
+				}
+				await this.replaceRemoteFile(sftp, temporaryPath, request.target.path, request.progressId);
+			}, request.progressId);
+		} catch (error) {
+			await this.withDirectorySftp(request.target, sftp => this.unlinkRemoteBestEffort(sftp, temporaryPath)).catch(() => undefined);
+			throw error;
+		}
+	}
+
+	private async sendLocalScpPath(request: ITurboFileTransferRequest, connection: ITurboFileSshConnectionOptions, remotePath: string, recursive: boolean, bytes: number, onProgress?: (transferredBytes: number) => void): Promise<void> {
+		if (canUseNativeOpenSshScpCommand(connection)) {
 			try {
-				await this.uploadPathWithNativeOpenSshScp(request.target.connection, request.source.path, request.target.path, recursive, initialRemoteSize, bytes, onProgress, request.progressId);
+				await this.uploadPathWithNativeOpenSshScp(connection, request.source.path, remotePath, recursive, 0, bytes, onProgress, request.progressId);
 				return;
 			} catch (error) {
 				if (this.isTransferCanceled(request.progressId)) {
@@ -3407,7 +3439,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		if (recursive) {
 			throw new Error('Native OpenSSH scp.exe is required for directory SCP upload.');
 		}
-		await this.uploadFileWithScpProtocol(request.target.connection, request.source.path, request.target.path, bytes, onProgress, request.progressId);
+		await this.uploadFileWithScpProtocol(connection, request.source.path, remotePath, bytes, onProgress, request.progressId);
 	}
 
 	private async runLocalScpDownload(request: ITurboFileTransferRequest, bytes: number, onProgress?: (transferredBytes: number) => void): Promise<void> {
@@ -3534,7 +3566,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				...args,
 				...(recursive ? ['-r'] : []),
 				sourceArg,
-				formatNativeScpRemoteSpec(connection, targetArg)
+				formatNativeScpRemoteSpec(connection, shouldPreferLegacyScpMode(connection) ? escapeLegacyScpRemotePath(targetArg) : targetArg)
 			], {
 				env,
 				inactivityTimeoutMs: recursive ? REMOTE_DIRECTORY_TRANSFER_INACTIVITY_TIMEOUT_MS : REMOTE_FILE_TRANSFER_INACTIVITY_TIMEOUT_MS,
@@ -3560,7 +3592,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			await withNativeOpenSshScpBaseArgs(connection, (args, env) => this.runCancelableLocalCommand('scp.exe', [
 				...args,
 				...(recursive ? ['-r'] : []),
-				formatNativeScpRemoteSpec(connection, sourceArg),
+				formatNativeScpRemoteSpec(connection, shouldPreferLegacyScpMode(connection) ? escapeLegacyScpRemotePath(sourceArg) : sourceArg),
 				localPath
 			], {
 				env,
@@ -3989,6 +4021,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				result = { ...result, strategy: progress?.strategy ?? result.strategy, bytes: Math.max(result.bytes, progress?.lastBytes ?? 0), completed, failed: Math.max(0, result.failed - (completed - result.completed)) };
 			}
 			this.recordTransferSchedulingResult(request.source, request.targetDirectory, result);
+			if (result.ok && request.progressId && !this.transferProgressSnapshots.get(request.progressId)?.complete) {
+				this.fireTransferProgress(request, result.bytes, result.bytes, 'complete', 'Transfer completed.', true, { strategy: result.strategy, completedItems: result.completed, totalItems: items.length });
+			}
 			if (!result.ok) {
 				this.fireTransferProgress(request, result.bytes, Math.max(result.bytes, request.expectedBytes ?? 0), 'transfer', result.message, true, {
 					strategy: result.strategy,
@@ -9761,6 +9796,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			keepaliveCountMax: 12
 		};
 
+		if (isTurboFileSftpHome(options, '/home')) {
+			this.nasHomes.set(config, { username: options.username, defaultPath: options.defaultPath });
+		}
 		if (options.password !== undefined) {
 			config.password = options.password;
 		}
@@ -10342,6 +10380,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			host: options.host,
 			port: options.port || 22,
 			username: options.username,
+			defaultPath: options.defaultPath,
 			password: options.password ?? '',
 			privateKeyPath: options.privateKeyPath ?? '',
 			privateKey: options.privateKey ?? '',
@@ -10421,6 +10460,25 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
+	private async initializeSftpHome(client: ISSHClient, sftp: ISFTPWrapper, device: Pick<ITurboFileSshConnectionOptions, 'username' | 'defaultPath'>): Promise<ISFTPWrapper> {
+		// One bounded capability check per connection, never per file or progress tick.
+		let mapper = this.sftpHomeMappers.get(client);
+		if (!mapper) {
+			mapper = withTurboFileTimeout(this.execRemoteBytes(client, 'cd "$HOME" && pwd -P', { timeoutMs: 2500 }).then(home =>
+				resolveTurboFileSftpHomeMapper(device, home.toString('utf8').trim(), async path => {
+					try {
+						return (await this.remoteStat(sftp, path)).isDirectory() ? 'directory' : 'unknown';
+					} catch (error) {
+						return isRemotePathMissingError(error) ? 'missing' : 'unknown';
+					}
+				})
+			), 4000, 'SFTP home check timed out.').catch(() => undefined);
+			this.sftpHomeMappers.set(client, mapper);
+		}
+		sftp.mapHomePath = await mapper;
+		return sftp;
+	}
+
 	private openSftp(client: ISSHClient, timeoutMs = REMOTE_DIRECTORY_SFTP_OPEN_TIMEOUT_MS): Promise<ISFTPWrapper> {
 		return new Promise((resolve, reject) => {
 			let settled = false;
@@ -10461,7 +10519,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 						this.getSftpOperationWatchdog(sftp, client);
 						const config = this.sshConnectionConfigs.get(client);
 						if (config) { this.sftpConnectionConfigs.set(sftp, config); }
-						resolve(sftp);
+						const device = config && this.nasHomes.get(config);
+						resolve(device ? this.initializeSftpHome(client, sftp, device) : sftp);
 					});
 				});
 			} catch (error) {
@@ -10559,6 +10618,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private openRemoteFile(sftp: ISFTPWrapper, remotePath: string, flags: string, mode?: number): Promise<Buffer> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			const callback = (error: Error | undefined, handle: Buffer): void => {
 				if (error) {
@@ -11895,6 +11955,17 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 
 		const now = Date.now();
 		const previous = this.transferProgressSnapshots.get(progressId);
+		// Coalesce high-frequency byte callbacks in place. Preserve first data, totals, route changes and terminal events.
+		if (!force && previous && previous.lastBytes > 0 && transferredBytes > 0 && (totalBytes === 0 || transferredBytes < totalBytes)
+			&& phase === 'transfer' && !extra.state && !extra.strategy?.startsWith('rsync') && now - previous.lastAt < TRANSFER_PROGRESS_EVENT_INTERVAL_MS) {
+			const pending = this.pendingTransferProgress.get(progressId);
+			if (pending && pending.phase === phase && pending.detail === detail && pending.extra.strategy === extra.strategy && pending.totalBytes === totalBytes) {
+				pending.transferredBytes = transferredBytes;
+				pending.extra = extra;
+				pending.request = request;
+				return;
+			}
+		}
 		const normalizedTransferred = Math.max(0, transferredBytes);
 		const normalizedTotal = Math.max(0, totalBytes);
 		const isDataProgress = phase !== 'prepare' && phase !== 'complete';
@@ -11990,7 +12061,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 		this.pendingTransferProgress.delete(progressId);
 
-		this.transferProgressSnapshots.set(progressId, { lastAt: now, lastBytes: normalizedTransferred, lastTotal: normalizedTotal,
+		this.transferProgressSnapshots.set(progressId, { complete: phase === 'complete', lastAt: now, lastBytes: normalizedTransferred, lastTotal: normalizedTotal,
 			strategy: extra.strategy ?? previous?.strategy, completedItems: extra.completedItems ?? previous?.completedItems });
 		const fallback = /fall(?:ing)? back|fallback/i.test(detail);
 		const state = /waiting for .*queue/i.test(detail)
@@ -12114,6 +12185,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private readRemoteFileBufferStream(sftp: ISFTPWrapper, remotePath: string, size: number): Promise<Buffer> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return new Promise((resolve, reject) => {
 			const stream = sftp.createReadStream?.(remotePath, {
 				highWaterMark: REMOTE_DIRECT_READ_CHUNK_BYTES
@@ -13380,6 +13452,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private readRemoteDirectory(sftp: ISFTPWrapper, remotePath: string): Promise<ISFTPFileEntry[]> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.readdir(remotePath, (error, list) => {
 				if (error) {
@@ -13499,6 +13572,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private remoteStat(sftp: ISFTPWrapper, remotePath: string): Promise<ISFTPStats> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.stat(remotePath, (error, stats) => {
 				if (error) {
@@ -13511,18 +13585,21 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private remoteLstat(sftp: ISFTPWrapper, remotePath: string): Promise<ISFTPStats> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.lstat(remotePath, (error, stats) => error ? reject(error) : resolve(stats));
 		}), SFTP_REQUEST_TIMEOUT_MS, localize('turbofile.sftpStatTimeout', 'SFTP timed out while reading remote file attributes.'));
 	}
 
 	private chmodRemote(sftp: ISFTPWrapper, remotePath: string, mode: number): Promise<void> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.chmod(remotePath, mode, error => error ? reject(error) : resolve());
 		}), SFTP_REQUEST_TIMEOUT_MS, localize('turbofile.sftpChmodTimeout', 'SFTP timed out while preserving file permissions.'));
 	}
 
 	private mkdirRemote(sftp: ISFTPWrapper, remotePath: string): Promise<void> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.mkdir(remotePath, error => {
 				if (error) {
@@ -13535,6 +13612,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private rmdirRemote(sftp: ISFTPWrapper, remotePath: string): Promise<void> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.rmdir(remotePath, error => {
 				if (error) {
@@ -13547,6 +13625,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private unlinkRemote(sftp: ISFTPWrapper, remotePath: string): Promise<void> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.unlink(remotePath, error => {
 				if (error) {
@@ -13559,6 +13638,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private realpathRemote(sftp: ISFTPWrapper, remotePath: string): Promise<string> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.realpath(remotePath, (error, resolvedPath) => {
 				if (error) {
@@ -13596,6 +13676,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private renameRemote(sftp: ISFTPWrapper, sourcePath: string, targetPath: string): Promise<void> {
+		sourcePath = sftp.mapHomePath?.(sourcePath) ?? sourcePath;
+		targetPath = sftp.mapHomePath?.(targetPath) ?? targetPath;
 		return this.getSftpOperationWatchdog(sftp).run(() => new Promise((resolve, reject) => {
 			sftp.rename(sourcePath, targetPath, error => {
 				if (error) {
@@ -13691,6 +13773,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 
 	/** Commit a verified sibling temporary file without deleting an existing user file. */
 	private async replaceRemoteFile(sftp: ISFTPWrapper, temporaryPath: string, targetPath: string, progressId?: string): Promise<void> {
+		temporaryPath = sftp.mapHomePath?.(temporaryPath) ?? temporaryPath;
+		targetPath = sftp.mapHomePath?.(targetPath) ?? targetPath;
 		this.throwIfTransferCanceled(progressId);
 		const previous = await this.getRemoteFileForReplacement(sftp, targetPath);
 		if (previous?.isFile() && previous.mode !== undefined) {
@@ -13759,6 +13843,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private fastGetRaw(sftp: ISFTPWrapper, remotePath: string, localPath: string, options?: ISFTPTransferOptions): Promise<void> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(reportActivity => new Promise((resolve, reject) => {
 			const callback = (error: Error | undefined): void => {
 				if (error) {
@@ -13785,6 +13870,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private fastPutRaw(sftp: ISFTPWrapper, localPath: string, remotePath: string, options?: ISFTPTransferOptions, exclusive?: { readonly mode: number; readonly onCreated: () => void }): Promise<void> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		return this.getSftpOperationWatchdog(sftp).run(reportActivity => new Promise((resolve, reject) => {
 			let remoteCloseError: Error | undefined;
 			const callback = (error: Error | undefined): void => {
@@ -13896,6 +13982,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private async ensureRemoteDirectory(sftp: ISFTPWrapper, remotePath: string): Promise<void> {
+		remotePath = sftp.mapHomePath?.(remotePath) ?? remotePath;
 		const normalized = remotePath.replace(/\\/g, '/');
 		if (!normalized || normalized === '/' || normalized === '.') {
 			return;
@@ -15944,7 +16031,7 @@ function buildOptimizedSftpCommand(port: number, hasPassword = false, identityPa
 }
 
 function shouldPreferLegacyScpMode(connection: ITurboFileSshConnectionOptions): boolean {
-	return !!connection.port && connection.port !== 22;
+	return (!!connection.port && connection.port !== 22) || isTurboFileSftpHome(connection, '/home');
 }
 
 function escapeLegacyScpRemotePath(path: string): string {

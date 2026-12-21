@@ -13,14 +13,14 @@ import { getTurboFileTransferErrorMessage } from '../../common/turbofileTransfer
 import { TurboFileRemoteCancellationError } from '../../common/turbofileRemoteProcessControl.js';
 
 interface IHarness {
-	readonly transferProgressSnapshots: Map<string, { lastAt: number; lastBytes: number; strategy: string; completedItems?: number }>;
+	readonly transferProgressSnapshots: Map<string, { lastAt: number; lastBytes: number; strategy: string; complete?: boolean; completedItems?: number }>;
 	readonly events: Partial<ITurboFileTransferProgressEvent>[];
 	transferFile(request: ITurboFileTransferRequest): Promise<ITurboFileTransferResult>;
 	transferBatch(request: ITurboFileBatchTransferRequest): Promise<ITurboFileBatchTransferResult>;
 }
 
 /** Replays public service error boundaries, including their actual batch result builder. */
-function harness(error: Error): IHarness {
+function harness(error?: Error): IHarness {
 	const file = path.join(process.cwd(), 'src/vs/platform/turbofile/electron-main/turbofileSshMainService.ts');
 	const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
 	const names = new Set(['transferFile', 'transferBatch', 'createBatchTransferResult']);
@@ -35,15 +35,16 @@ function harness(error: Error): IHarness {
 	assert.strictEqual(methods.length, names.size);
 	const code = ts.transpileModule(`class Harness {
 		transferProgressSnapshots = new Map(); transferCancellationRequests = new Set(); transferCancelHandlers = new Map(); events = [];
-		async transferFileCore() { throw failure; } async transferBatchCore() { throw failure; }
+		async transferFileCore() { if (failure) { throw failure; } return { ok: true, strategy: 'local-copy', bytes: 42 }; }
+		async transferBatchCore() { return { ...await this.transferFileCore(), completed: 1, failed: 0 }; }
 		isTransferCanceled() { return false; } recordTransferSchedulingResult() {} recordTransferSchedulingFailure() {}
 		scheduleTransferProgressCleanup() {} getTransferDurationMs() { return 0; }
-		fireTransferProgress(request, bytes, total, phase, detail, force, extra) { this.events.push({ transferredBytes: bytes, detail, ...extra }); }
+		fireTransferProgress(request, bytes, total, phase, detail, force, extra) { this.events.push({ transferredBytes: bytes, phase, detail, ...extra }); }
 		${methods.join('\n')}
 	}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 	class CanceledError extends Error { }
 	const Harness: new () => IHarness = new Function('failure', 'getTransferStrategy', 'getBatchTransferSchedulingSnapshot', 'formatTransferError', 'TurboFileTransferCanceledError', 'TRANSFER_CANCELED_MESSAGE', 'TurboFileRemoteCancellationError', `${code}; return Harness;`)(
-		error.name === 'TurboFileTransferCanceledError' ? new CanceledError(error.message) : error,
+		error?.name === 'TurboFileTransferCanceledError' ? new CanceledError(error.message) : error,
 		() => 'scp-direct', () => ({ workerLimit: 2 }), getTurboFileTransferErrorMessage, CanceledError, 'Transfer canceled.', TurboFileRemoteCancellationError
 	);
 	return new Harness();
@@ -52,6 +53,18 @@ function harness(error: Error): IHarness {
 const endpoints = { source: { kind: 'local' as const, path: '/source' }, target: { kind: 'local' as const, path: '/target' } };
 
 suite('TurboFileTransferFailurePropagation', () => {
+	test('successful fast paths have one completion even when no data event was emitted', async () => {
+		const service = harness();
+		await service.transferFile({ ...endpoints, progressId: 'file' });
+		await service.transferBatch({ source: endpoints.source, targetDirectory: endpoints.target, progressId: 'batch',
+			items: [{ sourcePath: '/source/first', targetName: 'first' }] });
+		service.transferProgressSnapshots.set('reported', { lastAt: 0, lastBytes: 42, strategy: 'local-copy', complete: true });
+		await service.transferFile({ ...endpoints, progressId: 'reported' });
+		assert.deepStrictEqual(service.events.map(event => [event.phase, event.transferredBytes, event.completedItems]), [
+			['complete', 42, undefined], ['complete', 42, 1]
+		]);
+	});
+
 	test('an unconfirmed remote stop is reported as failure rather than a successful cancellation', async () => {
 		const error = new TurboFileRemoteCancellationError();
 		const service = harness(error);

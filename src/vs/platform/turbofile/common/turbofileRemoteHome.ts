@@ -50,3 +50,29 @@ export function getRemoteDirectoryFallbackPaths(device: RemoteHome, path: string
 export function getTurboFilePathProtocol(device: RemoteHome & { readonly preferredTransferProtocol?: TurboFileTransferProtocol }, path: string): TurboFileTransferProtocol | undefined {
 	return isTurboFileSftpHome(device, path) ? 'sftp' : device.preferredTransferProtocol;
 }
+
+/** Translate only missing SFTP roots of the account confirmed by the SSH login shell. */
+export async function resolveTurboFileSftpHomeMapper(device: RemoteHome, physicalHome: string, probe: (path: string) => Promise<'directory' | 'missing' | 'unknown'>): Promise<((path: string) => string) | undefined> {
+	if (!isTurboFileSftpHome(device, '/home') || getHomeSuffix(device.username, physicalHome) !== '') {
+		return undefined;
+	}
+	const configured = device.defaultPath!;
+	if (configured.startsWith('/volume') && configured !== physicalHome && !configured.startsWith(physicalHome + '/')) {
+		return undefined;
+	}
+	const roots = [...new Set([physicalHome, '/var/services/homes/' + device.username])];
+	const states = await Promise.all(roots.map(probe));
+	const missing = roots.filter((_, i) => states[i] === 'missing');
+	if (missing.length === 0) {
+		return undefined;
+	}
+	for (const alias of ['/home', '/homes/' + device.username]) {
+		if (await probe(alias) === 'directory') {
+			return path => {
+				const root = missing.find(prefix => path === prefix || path.startsWith(prefix + '/'));
+				return root && !path.split('/').includes('..') ? alias + path.slice(root.length) : path;
+			};
+		}
+	}
+	return undefined;
+}

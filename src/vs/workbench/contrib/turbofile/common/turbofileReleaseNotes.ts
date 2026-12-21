@@ -21,6 +21,17 @@ function change(kind: TurboFileChangeKind, title: string, text: string) {
 /** Match by installed version, even when the update feed is unavailable. */
 export const turboFileReleaseNotes: readonly ITurboFileRelease[] = [
 	{
+		version: '2.0.2',
+		date: '2026-12-21',
+		introduction: [
+			localize('turbofile.release202.intro', "v2.0.2 修复了部分 NAS 能上传文件夹，却无法上传单个文件的问题。")
+		],
+		changes: [
+			change('fix', localize('turbofile.release202.nas.title', "NAS 文件传输"), localize('turbofile.release202.nas', "识别 SSH 与 SFTP 下不同的个人目录路径。大文件上传时核对临时文件大小，再替换目标文件。")),
+			change('performance', localize('turbofile.release202.progress.title', "传输进度"), localize('turbofile.release202.progress', "恢复 NAS 大文件的进度跟踪，合并密集的进度通知，为单项和批量任务补齐完成通知。"))
+		]
+	},
+	{
 		version: '2.0.1',
 		date: '2026-12-18',
 		introduction: [

@@ -4,11 +4,36 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
-import { getRemoteDirectoryFallbackPaths, getTurboFileConfiguredHomePath, getTurboFilePathProtocol, isTurboFileSftpHome } from '../../common/turbofileRemoteHome.js';
+import { getRemoteDirectoryFallbackPaths, getTurboFileConfiguredHomePath, getTurboFilePathProtocol, isTurboFileSftpHome, resolveTurboFileSftpHomeMapper } from '../../common/turbofileRemoteHome.js';
 import { resolveTransferPlan } from '../../common/turbofileTransferPlan.js';
 
 suite('TurboFileRemoteHome', () => {
 	const home = { username: 'user', defaultPath: '/var/services/homes/user' };
+
+	test('resolves missing NAS roots without rewriting sibling paths, other volumes or parent traversal', async () => {
+		const root = '/volume2/homes/user';
+		const map = await resolveTurboFileSftpHomeMapper(home, root, async path => path === '/home' ? 'directory' : 'missing');
+		assert.ok(map);
+		for (const path of [root, home.defaultPath]) {
+			assert.strictEqual(map(path + '/中文 空格/1.zip'), '/home/中文 空格/1.zip');
+			assert.strictEqual(map(path), '/home');
+		}
+		for (const path of ['/volume1/homes/user', root + '2', root + '/../other', '/home/user', '/homes/user', '/tmp']) {
+			assert.strictEqual(map(path), path);
+		}
+	});
+
+	test('retains visible roots and fails closed on uncertain identity or access errors', async () => {
+		const root = '/volume2/homes/user';
+		const map = await resolveTurboFileSftpHomeMapper(home, root, async path => path === root || path === '/homes/user' ? 'directory' : 'missing');
+		assert.strictEqual(map?.(root + '/test'), root + '/test');
+		assert.strictEqual(map?.(home.defaultPath + '/test'), '/homes/user/test');
+		assert.strictEqual(await resolveTurboFileSftpHomeMapper(home, root, async () => 'unknown'), undefined);
+		assert.strictEqual(await resolveTurboFileSftpHomeMapper(home, root, async () => 'missing'), undefined);
+		for (const [defaultPath, actual] of [['/home', root], ['/volume1/homes/user', root], [home.defaultPath, '/volume2/homes/other']]) {
+			assert.strictEqual(await resolveTurboFileSftpHomeMapper({ ...home, defaultPath }, actual, async () => assert.fail('unexpected probe')), undefined);
+		}
+	});
 
 	test('matches only the current account and preserves non-ASCII directory names', () => {
 		const suffix = '/数据/蓝色背景灯/1024x128';
