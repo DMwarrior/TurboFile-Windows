@@ -4133,8 +4133,8 @@ body.hc-black .turbofile-live-transfer-panel {
 
 /* Quick Look lives in the top layer, outside the virtualized file list. */
 dialog.turbofile-quick-look {
-	width: min(1100px, 90vw);
-	height: min(850px, 88vh);
+	width: min(1440px, 94vw);
+	height: min(1080px, 94vh);
 	max-width: none;
 	max-height: none;
 	margin: auto;
@@ -4302,6 +4302,81 @@ dialog.turbofile-quick-look {
 .turbofile-quick-look .tf-look-stage td:first-child {
 	left: 0;
 	min-width: 2em;
+}
+
+.turbofile-quick-look .tf-look-stage.is-picture {
+	overflow: clip;
+	touch-action: none;
+}
+
+.turbofile-quick-look .tf-look-stage.is-picture > img {
+	width: 100%;
+	height: 100%;
+	transform-origin: center;
+	user-select: none;
+}
+
+.turbofile-quick-look .tf-look-stage.is-word {
+	background: color-mix(in srgb, var(--vscode-editor-background) 94%, var(--vscode-foreground));
+	padding: 24px 12px;
+}
+
+.turbofile-quick-look .tf-look-stage > .tf-look-paper.tf-look-word {
+	display: flex;
+	flex-direction: column;
+	gap: 0.4em;
+	max-width: 760px;
+	padding: clamp(16px, 3vw, 32px) !important;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+	border-radius: 12px;
+	background: var(--vscode-editor-background);
+	color: var(--vscode-foreground);
+	line-height: 1.6;
+	tab-size: 4;
+}
+
+.turbofile-quick-look .tf-look-word [role="heading"] {
+	margin-top: 0.2em;
+	line-height: 1.35;
+	font-weight: 700;
+}
+
+.turbofile-quick-look .tf-look-word [role="heading"]:first-child {
+	margin-top: 0;
+}
+
+.turbofile-quick-look .tf-look-word [aria-level="1"] {
+	font-size: 1.333em;
+}
+
+.turbofile-quick-look .tf-look-word [aria-level="2"] {
+	font-size: 1.12em;
+}
+
+.turbofile-quick-look .tf-look-word .tf-look-blank {
+	height: 0.267em;
+}
+
+.turbofile-quick-look .tf-look-list-item::before {
+	content: "•";
+	display: inline-block;
+	width: 1em;
+	margin-inline-start: -1em;
+	text-align: center;
+	color: var(--vscode-descriptionForeground);
+}
+
+.turbofile-quick-look .tf-look-stage .tf-look-word table {
+	table-layout: fixed;
+	width: 100%;
+}
+
+.turbofile-quick-look .tf-look-stage .tf-look-word td {
+	position: static;
+	background: transparent;
+	text-align: start;
+	white-space: pre-wrap;
+	vertical-align: top;
 }
 
 .turbofile-quick-look :is(.tf-look-info, .tf-look-message) {

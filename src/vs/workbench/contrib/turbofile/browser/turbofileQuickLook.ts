@@ -53,7 +53,75 @@ function textDecoder(bytes: Uint8Array): TextDecoder | undefined {
 	}
 }
 
+interface IWordSpan {
+	text: string;
+	bold: boolean;
+	italic: boolean;
+	underline: boolean;
+}
+
+type WordBlock = { kind: 'table' | 'row' | 'cell' | 'endTable' }
+	| { kind: 'paragraph'; spans: IWordSpan[]; heading: number; list: boolean; depth: number };
+
+function renderWordDocument(blocks: readonly WordBlock[]): HTMLElement {
+	const paper = $('.tf-look-paper.tf-look-word');
+	const tables: { table: HTMLTableElement; parent: HTMLElement; row?: HTMLTableRowElement }[] = [];
+	let parent = paper;
+	for (const block of blocks) {
+		const current = tables.at(-1);
+		switch (block.kind) {
+			case 'table': {
+				const table = paper.ownerDocument.createElement('table');
+				parent.append(table);
+				tables.push({ table, parent });
+				break;
+			}
+			case 'row':
+				if (current) { current.row = current.table.insertRow(); }
+				break;
+			case 'cell':
+				if (current?.row) { parent = current.row.insertCell(); }
+				break;
+			case 'endTable':
+				parent = tables.pop()?.parent ?? paper;
+				break;
+			case 'paragraph': {
+				const paragraph = $('div');
+				if (block.spans.every(span => !span.text.trim())) {
+					paragraph.className = 'tf-look-blank';
+				} else {
+					if (block.heading) {
+						paragraph.setAttribute('role', 'heading');
+						paragraph.setAttribute('aria-level', String(block.heading));
+					}
+					if (block.list) {
+						paragraph.classList.add('tf-look-list-item');
+						paragraph.style.paddingInlineStart = (1 + block.depth) + 'em';
+					}
+					for (const run of block.spans) {
+						if (!run.bold && !run.italic && !run.underline) {
+							paragraph.append(run.text);
+							continue;
+						}
+						const span = $('span');
+						span.textContent = run.text;
+						if (run.bold) { span.style.fontWeight = 'bold'; }
+						if (run.italic) { span.style.fontStyle = 'italic'; }
+						if (run.underline) { span.style.textDecoration = 'underline'; }
+						paragraph.append(span);
+					}
+				}
+				parent.append(paragraph);
+				break;
+			}
+		}
+	}
+	if (!paper.childElementCount) { paper.textContent = '没有可显示的文本'; }
+	return paper;
+}
+
 interface IQuickLookDocument {
+	blocks?: WordBlock[];
 	lines?: string[];
 	sheets?: string[];
 	rows?: string[][];
@@ -109,15 +177,40 @@ export function showQuickLook(
 		store.dispose();
 		onClose();
 	};
+	let panX = 0;
+	let panY = 0;
+	const isPicture = () => kind === 'image' || kind === 'thumbnail';
+	const positionImage = () => {
+		const image = stage.querySelector('img');
+		if (!isPicture() || !image?.naturalWidth || !image.naturalHeight) { return; }
+		const width = stage.clientWidth;
+		const height = stage.clientHeight;
+		const fit = Math.min(width / image.naturalWidth, height / image.naturalHeight);
+		const limitX = Math.max(0, (image.naturalWidth * fit * zoom - width) / 2);
+		const limitY = Math.max(0, (image.naturalHeight * fit * zoom - height) / 2);
+		panX = Math.max(-limitX, Math.min(limitX, panX));
+		panY = Math.max(-limitY, Math.min(limitY, panY));
+		image.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+	};
+	const resize = new win.ResizeObserver(positionImage);
+	resize.observe(stage);
+	store.add({ dispose: () => resize.disconnect() });
 	const setZoom = (value: number) => {
-		zoom = Math.max(0.25, Math.min(6, value));
+		const previous = zoom;
+		zoom = isPicture() ? Math.max(0.01, Math.min(40, value)) : Math.max(0.25, Math.min(6, value));
+		if (isPicture()) {
+			// Keep the pixel at the viewport center fixed even after dragging.
+			panX *= zoom / previous;
+			panY *= zoom / previous;
+			positionImage();
+		}
 		stage.style.setProperty('--look-zoom', String(zoom));
 		stage.classList.toggle('is-zoomed', zoom > 1);
 		reset.textContent = Math.round(zoom * 100) + '%';
 	};
-	button(tools, Codicon.zoomOut, '缩小', () => setZoom(zoom / 1.2));
+	button(tools, Codicon.zoomOut, '缩小', () => setZoom(isPicture() ? zoom * 0.65 : zoom / 1.2));
 	const reset = button(tools, Codicon.screenNormal, '恢复缩放', () => setZoom(1));
-	button(tools, Codicon.zoomIn, '放大', () => setZoom(zoom * 1.2));
+	button(tools, Codicon.zoomIn, '放大', () => setZoom(zoom * (isPicture() ? 1.35 : 1.2)));
 	button(tools, Codicon.goToFile, '打开文件 (Enter)', () => { close(); open(); });
 	button(tools, Codicon.close, '关闭 (Esc)', close);
 
@@ -197,11 +290,13 @@ export function showQuickLook(
 				element.alt = item.name;
 				element.decoding = 'async';
 				element.draggable = false;
+				if (isPicture()) { element.onload = positionImage; }
 				element.ondblclick = () => setZoom(zoom === 1 ? 2 : 1);
 			}
 			element.onerror = () => info(item);
 			element.src = url;
 			view.value = { dispose: () => {
+				element.onload = null;
 				element.onerror = null;
 				if (media) {
 					media.pause();
@@ -239,7 +334,9 @@ export function showQuickLook(
 		}
 		const doc: IQuickLookDocument = JSON.parse(new TextDecoder().decode(bytes));
 		pages(doc.sheets);
-		if (doc.rows) {
+		if (kind === 'docx' && doc.blocks) {
+			stage.replaceChildren(renderWordDocument(doc.blocks));
+		} else if (doc.rows) {
 			const table = document.createElement('table');
 			const head = table.createTHead().insertRow();
 			head.insertCell();
@@ -256,7 +353,7 @@ export function showQuickLook(
 			stage.replaceChildren(table);
 		} else {
 			const box = kind === 'docx' || kind === 'pptx' ? $('.tf-look-paper') : $('pre');
-			box.textContent = doc.lines?.join(kind === 'docx' ? '\n\n' : '\n') || (kind === 'folder' ? '空文件夹' : '没有可显示的文本');
+			box.textContent = doc.lines?.join('\n') || (kind === 'folder' ? '空文件夹' : '没有可显示的文本');
 			stage.replaceChildren(box);
 		}
 		if (doc.truncated) { pagination.append('仅显示部分内容'); }
@@ -266,6 +363,9 @@ export function showQuickLook(
 		file.clear();
 		view.clear();
 		kind = quickLookKind(item);
+		panX = panY = 0;
+		stage.classList.toggle('is-picture', isPicture());
+		stage.classList.toggle('is-word', kind === 'docx');
 		page = 0;
 		count = 1;
 		id = generateUuid();
@@ -352,11 +452,22 @@ export function showQuickLook(
 	};
 	stage.onpointermove = e => {
 		if (stage.hasPointerCapture(e.pointerId)) {
-			stage.scrollBy(-e.movementX, -e.movementY);
+			if (isPicture()) {
+				panX += e.movementX;
+				panY += e.movementY;
+				positionImage();
+			} else {
+				stage.scrollBy(-e.movementX, -e.movementY);
+			}
 		}
 	};
 	stage.onwheel = e => {
-		if (e.ctrlKey || kind === 'image' || kind === 'thumbnail') {
+		if (isPicture()) {
+			e.preventDefault();
+			e.stopPropagation();
+			const delta = Math.max(-5, Math.min(5, -e.deltaY / 10));
+			setZoom(zoom + delta * zoom * 0.1);
+		} else if (e.ctrlKey) {
 			e.preventDefault();
 			setZoom(zoom * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
 		}

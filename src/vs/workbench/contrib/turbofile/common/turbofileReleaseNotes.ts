@@ -24,9 +24,10 @@ export const turboFileReleaseNotes: readonly ITurboFileRelease[] = [
 		version: '2.0.2',
 		date: '2026-12-21',
 		introduction: [
-			localize('turbofile.release202.intro', "v2.0.2 修复了部分 NAS 能上传文件夹，却无法上传单个文件的问题。")
+			localize('turbofile.release202.intro', "v2.0.2 改进了空格快速预览，并修复部分 NAS 单文件上传失败的问题。")
 		],
 		changes: [
+			change('improvement', localize('turbofile.release202.look.title', "空格快速预览"), localize('turbofile.release202.look', "扩大预览窗口，保留 DOCX 的标题、列表、表格和常用文字格式。图片以窗口中心缩放，支持放大后拖动。")),
 			change('fix', localize('turbofile.release202.nas.title', "NAS 文件传输"), localize('turbofile.release202.nas', "识别 SSH 与 SFTP 下不同的个人目录路径。大文件上传时核对临时文件大小，再替换目标文件。")),
 			change('performance', localize('turbofile.release202.progress.title', "传输进度"), localize('turbofile.release202.progress', "恢复 NAS 大文件的进度跟踪，合并密集的进度通知，为单项和批量任务补齐完成通知。"))
 		]
