@@ -1,37 +1,37 @@
 {
-  "version": "2.0.2",
-  "name": "极速传 2.0.2",
-  "notes": "# 极速传 2.0.2\n\n发布日期：2026-12-21\n\n## 问题修复\n\n- 修复部分 NAS 能上传文件夹、上传单个文件却在 0 字节提示权限不足的问题。自动识别当前用户的 SSH 和 SFTP 个人目录路径，无需更改传输模式。\n- 对需要路径转换的 NAS，单文件 SCP 上传先写入临时文件，核对大小后再替换目标文件。\n\n## 空格快速预览\n\n- DOCX 以纸张样式显示，保留标题层级、列表、表格和常用文字格式，收紧空行间距。\n- 图片以窗口中心为缩放基准，滚轮和按钮与原图预览使用相同步长，放大后可拖动查看细节。\n- 扩大快速预览窗口，减少查看文档时的滚动。\n\n## 传输进度\n\n- 恢复 NAS 大文件的上传进度跟踪，补齐单项和批量传输的完成通知。\n- 合并短时间内的重复进度通知，减少传输中主进程和界面的处理开销。\n",
-  "pub_date": "2026-12-21T08:20:42.597Z",
+  "version": "2.0.3",
+  "name": "极速传 2.0.3",
+  "notes": "# 极速传 2.0.3\n\n发布日期：2026-12-23\n\n## 传输与资源占用\n\n文件夹和多文件任务可边传输边统计大小。根据设备资源调整并发与缓冲，减少低配置 Windows 设备的内存压力。\n\n## 传输进度\n\n改进同设备复制、移动和中转的进度反馈。移除速度曲线，加粗进度条，保留实时速度、已传容量和预计剩余时间。\n\n## 图片预览\n\n单击底部文件名即可复制完整名称，也可以从右键菜单复制。缩小切图控件，移除顶部工具按钮的背景。\n\n## 设备管理与终端\n\n设备卡片随窗口宽度自动排列，每行最多显示 10 台设备。终端标签直接显示设备名称。\n",
+  "pub_date": "2026-12-23T06:15:21.945Z",
   "platforms": {
     "windows-x64": {
-      "url": "https://github.com/DMwarrior/TurboFile-Windows/releases/download/v2.0.2/TurboFileSetup-win32-x64-2.0.2.exe",
-      "sha256": "f40f54868e74cabf504e0b619b225951ede18f6920a25ddd2abdad8e6cb3a714",
-      "size": 112985611,
+      "url": "https://github.com/DMwarrior/TurboFile-Windows/releases/download/v2.0.3/TurboFileSetup-win32-x64-2.0.3.exe",
+      "sha256": "9e195835c98dd7b0ad94ab381e1c7c093de616fbf7163d99de4dba0c73ce5ba4",
+      "size": 112982261,
       "parts": [
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.2/TurboFileSetup-win32-x64-2.0.2.exe.part001",
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.3/TurboFileSetup-win32-x64-2.0.3.exe.part001",
           "size": 33554432,
-          "sha256": "098421273711d92710d55cf5132efdedf729c3cf94a6f73cc247e0d3fbdc56d9"
+          "sha256": "84ccca31cfe0df36a766940b5184b30d3f6d08c58c7fcfa99512b0f560797f80"
         },
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.2/TurboFileSetup-win32-x64-2.0.2.exe.part002",
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.3/TurboFileSetup-win32-x64-2.0.3.exe.part002",
           "size": 33554432,
-          "sha256": "cbe5db29e385a76f220439b535b2e42ebab3937ea9dd5ccf6ae9c2e31fe9912d"
+          "sha256": "95ee102f7c6f961895aa63ebde0707b00f7b0b99ce4cb2a04867b2f28a0e8c71"
         },
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.2/TurboFileSetup-win32-x64-2.0.2.exe.part003",
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.3/TurboFileSetup-win32-x64-2.0.3.exe.part003",
           "size": 33554432,
-          "sha256": "9e2e1c0d5699646c2203c8707f31d2946eeaacc32a2632ceb02851d8720976b8"
+          "sha256": "2635d6c79030efa997b81a5d1c8bbab8d49b77d825c2302c6c576116255e62aa"
         },
         {
-          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.2/TurboFileSetup-win32-x64-2.0.2.exe.part004",
-          "size": 12322315,
-          "sha256": "8a1f2a159479b8a2d0ece8ae4395bc7b04c11e475331e692f63ffcb9a04336ee"
+          "url": "https://gitee.com/fkwarrior/TurboFile-Windows/releases/download/v2.0.3/TurboFileSetup-win32-x64-2.0.3.exe.part004",
+          "size": 12318965,
+          "sha256": "a8540b5d35d02fcf7e19f51ec4134a6d734bb90916fa8d2945cae9583a9358d1"
         }
       ],
       "mirrors": [
-        "https://api.github.com/repos/DMwarrior/TurboFile-Windows/releases/assets/914331373"
+        "https://api.github.com/repos/DMwarrior/TurboFile-Windows/releases/assets/926181048"
       ]
     }
   }
