@@ -15,6 +15,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 const MAX_OUTPUT: usize = 1024 * 1024;
+const MAX_WIDTH: usize = 640;
 
 // SAFETY: the trusted host reserves disjoint input and output buffers above
 // __heap_base for one synchronous call. No address survives a memory grow.
@@ -26,7 +27,7 @@ pub unsafe extern "C" fn thumbnail(input: *const u8, length: usize, target: usiz
 }
 
 fn scale(source: &[u8], target: usize, dest: &mut [u8]) -> Option<usize> {
-	if !(64..=640).contains(&target) || source.len() > 8 * 1024 * 1024 {
+	if !(64..=MAX_WIDTH).contains(&target) || source.len() > 8 * 1024 * 1024 {
 		return None;
 	}
 	if source.len() < 54 || &source[..2] != b"BM" {
@@ -82,13 +83,21 @@ fn scale(source: &[u8], target: usize, dest: &mut [u8]) -> Option<usize> {
 	] {
 		bmp[i..i + 4].copy_from_slice(&(value as u32).to_le_bytes());
 	}
+	// Every scanline uses the same pixel centres. Compute the byte offsets
+	// once per image instead of dividing once per output pixel.
+	let mut columns = [0usize; MAX_WIDTH];
+	let columns = columns.get_mut(..w)?;
+	for (x, offset) in columns.iter_mut().enumerate() {
+		*offset = ((2 * x + 1) * width / (2 * w)) * bpp;
+	}
 	for y in 0..h {
 		let sy = (2 * y + 1) * height / (2 * h);
 		let from = start + (if raw_height < 0 { sy } else { height - sy - 1 }) * stride;
 		let to = 54 + (h - y - 1) * row;
-		for x in 0..w {
-			let offset = from + ((2 * x + 1) * width / (2 * w)) * bpp;
-			bmp[to + 3 * x..to + 3 * x + 3].copy_from_slice(&source[offset..offset + 3]);
+		let pixels = bmp[to..to + 3 * w].chunks_exact_mut(3);
+		for (pixel, &column) in pixels.zip(columns.iter()) {
+			let offset = from + column;
+			pixel.copy_from_slice(&source[offset..offset + 3]);
 		}
 	}
 	Some(len)

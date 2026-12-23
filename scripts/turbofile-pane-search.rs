@@ -22,27 +22,19 @@ fn mask(text: &[u16]) -> u32 {
     text.iter().fold(0, |bits, &c| bits | 1u32.wrapping_shl(c as u32))
 }
 
-fn rank(name: &[u16], query: &[u16]) -> u8 {
-    let mut best = 0;
-    for word in query.split(|&c| c == 32) {
-        if word.is_empty() { continue; }
-        if word.len() > name.len() { return MISS; }
-        let mut matched = 0;
-        let mut score = MISS;
-        for (i, &c) in name.iter().enumerate() {
-            if c == word[0] && name[i..].starts_with(word) {
-                score = if i > 0 { 2 } else if word.len() == name.len() { 0 } else { 1 };
-                break;
-            }
-            if matched < word.len() && c == word[matched] {
-                matched += 1;
-                if matched == word.len() { score = 3; }
-            }
-        }
-        if score == MISS { return MISS; }
-        best = best.max(score);
+fn rank_word(name: &[u16], word: &[u16]) -> u8 {
+    if word.len() > name.len() { return MISS; }
+    let Some(start) = name.iter().position(|&c| c == word[0]) else { return MISS };
+    if name[start..].starts_with(word) {
+        return if start > 0 { 2 } else { u8::from(word.len() != name.len()) };
     }
-    best
+    // An earlier scattered match must not hide a later contiguous match.
+    let tail = &name[start + 1..];
+    let mut chars = tail.iter();
+    if !word[1..].iter().all(|needle| chars.any(|c| c == needle)) {
+        return MISS;
+    }
+    if tail.windows(word.len()).any(|part| part[0] == word[0] && part == word) { 2 } else { 3 }
 }
 
 // SAFETY: the private host builds aligned, disjoint arrays above __heap_base.
@@ -59,17 +51,32 @@ pub unsafe extern "C" fn search(
     let masks = unsafe { slice::from_raw_parts_mut(masks, count) };
     let ranks = unsafe { slice::from_raw_parts_mut(ranks, count) };
     let query = unsafe { slice::from_raw_parts(query, len) };
+    if len == 0 {
+        for i in 0..count {
+            masks[i] = mask(&text[offsets[i] as usize..offsets[i+1] as usize]);
+        }
+        return;
+    }
+    // The picker passes at most 1024 UTF-16 units. Split once per keystroke,
+    // keeping borrowed slices in a bounded stack buffer.
+    let mut words: [&[u16]; 512] = [&[]; 512];
+    let mut n = 0;
+    for word in query.split(|&c| c == 32).filter(|w| !w.is_empty()) {
+        words[n] = word;
+        n += 1;
+    }
     let target = mask(query) & !1;
     for i in 0..count {
-        if len != 0 && masks[i] & target != target {
+        if masks[i] & target != target {
             ranks[i] = MISS;
             continue;
         }
         let name = &text[offsets[i] as usize..offsets[i+1] as usize];
-        if len == 0 {
-            masks[i] = mask(name);
-        } else {
-            ranks[i] = rank(name, query);
+        let mut best = 0;
+        for word in &words[..n] {
+            best = best.max(rank_word(name, word));
+            if best == MISS { break; }
         }
+        ranks[i] = best;
     }
 }

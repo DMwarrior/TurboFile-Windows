@@ -73,7 +73,7 @@ export interface ITurboFileSshService {
 	 * device as the target directory.
 	 */
 	movePathsIntoDirectory(sources: readonly ITurboFileTransferEndpoint[], targetDirectory: string, options?: ITurboFileCancelableOperationOptions): Promise<ITurboFileFileOperationResult>;
-	calculatePathSize(endpoint: ITurboFileTransferEndpoint, options?: ITurboFileCancelableOperationOptions): Promise<ITurboFilePathSizeResult>;
+	calculatePathSize(endpoint: ITurboFileTransferEndpoint, options?: ITurboFileCancelableOperationOptions & { forTransfer?: boolean; transferProgressId?: string }): Promise<ITurboFilePathSizeResult>;
 	writeInternalClipboardMarker(): Promise<string>;
 	readWindowsClipboardFiles(): Promise<ITurboFileWindowsClipboardFilesResult>;
 	startWindowsFileDrag(request: ITurboFileStartWindowsDragRequest): Promise<ITurboFileStartWindowsDragResult>;
@@ -446,6 +446,10 @@ export interface ITurboFileBatchTransferResult {
 }
 
 export interface ITurboFileTransferProgressEvent {
+	/** Source bytes received by a streaming relay. transferredBytes tracks the target. */
+	readonly relayDownloadedBytes?: number;
+	/** Encrypted rsync tunnel counts are not comparable to file sizes. */
+	readonly relayWire?: { readonly received: number; readonly sent: number };
 	readonly progressId: string;
 	readonly transferredBytes: number;
 	readonly totalBytes: number;
@@ -474,6 +478,8 @@ export interface ITurboFileFileOperationResult {
 export interface ITurboFilePathSizeResult extends ITurboFileFileOperationResult {
 	readonly size: number;
 	readonly humanSize?: string;
+	/** Estimated uncompressed tar records, excluding the end of archive. */
+	readonly tarBytes?: number;
 }
 
 export interface ITurboFileWindowsClipboardFilesResult extends ITurboFileFileOperationResult {

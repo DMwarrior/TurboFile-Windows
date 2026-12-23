@@ -94,8 +94,8 @@ import { getTurboFileTitlebarUpdateActionKind, getTurboFileUpdateDownloadPercent
 import { summarizeTurboFileReleaseNotes, turboFileReleaseNotes } from '../common/turbofileReleaseNotes.js';
 import { showTurboFileReleaseDialog, showTurboFileShortcutGuide } from './turbofileReleaseDialog.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
-import { aggregateTurboFileTransferProgress, chooseDisplayTransferSpeed, createTurboFileTransferSizePolicy, isTurboFileTransferProgressQuiet, resolveTurboFileVisibleTotalBytes, shouldStartTransferTiming, trimTurboFileTaskHistory, TurboFileTransferMetricsDisplay, TURBOFILE_TRANSFER_LIVE_TICK_INTERVAL_MS } from '../common/turbofileTransferDisplay.js';
-import { getTurboFileTransferProgressView, TurboFileTransferSpeedHistory } from '../common/turbofileTransferProgressView.js';
+import { aggregateTurboFileTransferProgress, chooseDisplayTransferSpeed, createTurboFileTransferSizePolicy, isTurboFileTransferProgressQuiet, ITurboFileProgressSize, resolveTurboFileVisibleTotalBytes, shouldStartTransferTiming, trimTurboFileTaskHistory, TurboFileTransferMetricsDisplay, TURBOFILE_TRANSFER_LIVE_TICK_INTERVAL_MS } from '../common/turbofileTransferDisplay.js';
+import { getTurboFileTransferProgressView } from '../common/turbofileTransferProgressView.js';
 import { TurboFileTransferProgressDialog } from './turbofileTransferProgressDialog.js';
 import { shouldRetargetWindowsDesktopPane } from '../common/turbofileWindowsLocation.js';
 import { enterTurboFileTrashDirectory, enterTurboFileTrashView, isTurboFileTrashBrowsePathAllowed, isTurboFileTrashRootView, leaveTurboFileTrashDirectory, leaveTurboFileTrashView, mapTurboFileTrashItemsToRows, TurboFileTrashPaneMode } from '../common/turbofileTrashView.js';
@@ -443,7 +443,17 @@ interface TurboFileOptimisticRenameSnapshot {
 	readonly selectionAnchorPath?: string;
 }
 
+interface TurboFileRelaySample {
+	bytes: number;
+	lastProgressAt: number;
+	lastSampleAt: number;
+	lastSampleBytes: number;
+	speedSamples: number[];
+	speedBytesPerSecond: number;
+}
+
 interface TurboFileTaskTransferItem {
+	progressSize?: ITurboFileProgressSize;
 	lastProgressAt?: number;
 	readonly name: string;
 	readonly type: TurboFileFileType;
@@ -467,9 +477,14 @@ interface TurboFileTaskTransferItem {
 }
 
 interface TurboFileTask {
+	progressSize?: ITurboFileProgressSize;
+	cancelSizeProbe?: () => void;
 	lastProgressAt?: number;
 	transferSource?: string;
 	transferTarget?: string;
+	relayPhaseStartedAt?: number;
+	relayDownload?: TurboFileRelaySample;
+	relayWireUpload?: TurboFileRelaySample;
 	transferProgressPhase?: ITurboFileTransferProgressEvent['phase'];
 	/** The last measured progress counter, retained when completion reports file payload size. */
 	transferProgressBytes?: number;
@@ -861,7 +876,6 @@ export class TurboFileEditor extends EditorPane {
 	private imageGridObserver: IntersectionObserver | undefined;
 	private liveTransferTicker: number | undefined;
 	private readonly transferMetricsDisplay = new TurboFileTransferMetricsDisplay();
-	private readonly transferProgressHistory = new TurboFileTransferSpeedHistory();
 	private readonly transferProgressDialog = this._register(new MutableDisposable<TurboFileTransferProgressDialog>());
 	private transferProgressTaskIds: number[] = [];
 	private transferProgressTasks: readonly TurboFileTask[] | undefined;
@@ -3502,8 +3516,9 @@ export class TurboFileEditor extends EditorPane {
 		});
 		const title = $('.turbofile-page-card-title');
 		title.appendChild(this.renderDevicePageIcon(device));
-		const titleText = $('span');
+		const titleText = $('span.turbofile-device-page-name');
 		titleText.textContent = device.name;
+		titleText.title = device.name;
 		title.appendChild(titleText);
 		const status = $('span.turbofile-device-card-status');
 		const runtimeStatus = this.getDeviceRuntimeStatus(device);
@@ -4057,6 +4072,7 @@ export class TurboFileEditor extends EditorPane {
 		key.textContent = label;
 		const content = $('strong');
 		content.textContent = value;
+		content.title = value;
 		line.appendChild(key);
 		line.appendChild(content);
 		return line;
@@ -6082,8 +6098,7 @@ export class TurboFileEditor extends EditorPane {
 			() => {
 				const running = this.tasks.filter(task => this.transferProgressTaskIds.includes(task.id) && task.status === 'running');
 				void this.cancelRunningTransfers(running);
-			},
-			value => this.formatSpeed(value)
+			}
 		);
 		this.transferProgressDialog.value = dialog;
 		this.container.appendChild(dialog.element);
@@ -6108,12 +6123,11 @@ export class TurboFileEditor extends EditorPane {
 	/** Reuse the status bar's atomic snapshot. Never scan a directory or contact a device here. */
 	private refreshTransferProgressDialog(): void {
 		const dialog = this.transferProgressDialog.value;
-		const running = this.tasks.filter(task => task.kind === 'transfer' && task.status === 'running');
-		if (!running.length && !dialog) {
+		if (!dialog || !this.isEditorVisible || this.activePage !== 'transfer') {
 			return;
 		}
 		// Keep finished members of an open multi-task view, including their failures and byte counts.
-		const tasks = dialog ? this.transferProgressTasks ?? this.tasks.filter(task => this.transferProgressTaskIds.includes(task.id)) : running;
+		const tasks = this.transferProgressTasks ?? this.tasks.filter(task => this.transferProgressTaskIds.includes(task.id));
 		if (!tasks.length) {
 			return;
 		}
@@ -6121,23 +6135,20 @@ export class TurboFileEditor extends EditorPane {
 		const summary = this.getLiveTransferAggregate(tasks);
 		const status = hasRunning ? 'running' : tasks.some(task => task.status === 'error') ? 'error'
 			: tasks.some(task => task.status === 'canceled') ? 'canceled' : 'success';
-		const startedAt = summary.startedAt ?? Math.min(...tasks.map(task => task.startedAt));
+		const phaseStart = tasks.length === 1 && hasRunning ? tasks[0].relayPhaseStartedAt : undefined;
+		const startedAt = phaseStart ?? summary.startedAt ?? Math.min(...tasks.map(task => task.startedAt));
 		const endedAt = hasRunning ? Date.now() : Math.max(...tasks.map(task => task.endedAt ?? task.startedAt));
 		const elapsedMs = Math.max(0, endedAt - startedAt);
-		// Tar counters measure archive bytes, not the selected file's raw size. Do not divide unlike units.
-		const totalBytes = tasks.every(task => task.trackTotalBytes && !task.strategy?.startsWith('tar')) ? summary.totalBytes : undefined;
+		// Only the streaming tar relay already strips archive headers and padding.
+		const totalBytes = tasks.every(task => task.progressSize || (task.trackTotalBytes && (!task.strategy?.startsWith('tar') || task.strategy === 'tar-relay'))) ? summary.totalBytes : undefined;
 		const metrics = getTurboFileTransferProgressView({
 			status,
-			transferredBytes: tasks.reduce((sum, task) => sum + (task.transferProgressBytes ?? task.transferredBytes ?? task.bytes ?? 0), 0),
+			transferredBytes: tasks.some(task => task.progressSize) ? summary.transferredBytes
+				: tasks.reduce((sum, task) => sum + (task.transferProgressBytes ?? task.transferredBytes ?? task.bytes ?? 0), 0),
 			totalBytes,
 			elapsedMs,
 			speedBytesPerSecond: hasRunning ? summary.speedBytesPerSecond : 0
 		});
-		const historyKey = tasks.map(task => `${task.id}:${task.strategy ?? ''}:${task.transferProgressPhase ?? ''}:${task.activeTransferItemIndex ?? ''}`).join(',');
-		this.transferProgressHistory.sample(historyKey, elapsedMs, metrics.speedBytesPerSecond);
-		if (!dialog || !this.isEditorVisible || this.activePage !== 'transfer') {
-			return;
-		}
 		let state: string;
 		if (tasks.some(task => task.cancelRequested && task.status === 'running')) {
 			state = localize('turbofile.progress.canceling', "正在取消…");
@@ -6154,9 +6165,22 @@ export class TurboFileEditor extends EditorPane {
 		}
 		const task = tasks.find(task => task.status === 'error') ?? tasks[0];
 		const phase = task.transferProgressPhase;
-		const phaseLabel = phase === 'relay-download' ? localize('turbofile.progress.relayDownload', "中转：下载至本机")
+		let phaseLabel = phase === 'relay-download' ? localize('turbofile.progress.relayDownload', "中转：下载至本机")
 			: phase === 'relay-upload' ? localize('turbofile.progress.relayUpload', "中转：上传至目标")
 				: this.getTransferProtocolLabel(task.strategy) ?? localize('turbofile.progress.preparing', "准备传输");
+		if (tasks.length === 1 && hasRunning && task.relayDownload) {
+			const linkText = (sample: TurboFileRelaySample, total?: number): string => {
+				const amount = total && total > 0 ? Math.min(100, Math.floor(sample.bytes / total * 100)) + '%' : formatSize(sample.bytes);
+				const rate = isTurboFileTransferProgressQuiet(sample.lastProgressAt, Date.now()) || (total !== undefined && sample.bytes >= total) ? 0 : sample.speedBytesPerSecond;
+				return amount + ' ' + this.formatSpeed(rate);
+			};
+			const download = linkText(task.relayDownload, task.relayWireUpload ? undefined : metrics.totalBytes);
+			const upload = task.relayWireUpload ? linkText(task.relayWireUpload)
+				: (metrics.percentage === undefined ? formatSize(metrics.transferredBytes) : metrics.percentage + '%') + ' ' + this.formatSpeed(metrics.speedBytesPerSecond);
+			phaseLabel = task.relayWireUpload
+				? localize('turbofile.progress.relayWire', "中转流量 · 下载 {0} · 上传 {1}", download, upload)
+				: localize('turbofile.progress.relayBoth', "中转 · 下载 {0} · 上传 {1}", download, upload);
+		}
 		const detail = task.error ?? (hasRunning && tasks.some(task => task.status === 'running' && isTurboFileTransferProgressQuiet(task.lastProgressAt ?? task.startedAt, Date.now()))
 			? localize('turbofile.awaitingProgress', "等待进度反馈（任务未结束）") : phaseLabel);
 		// Completion uses the same accounting as the journal/status bar, including preparation.
@@ -6169,7 +6193,6 @@ export class TurboFileEditor extends EditorPane {
 			: undefined;
 		dialog.update({
 			metrics,
-			history: this.transferProgressHistory.read(),
 			speed: this.formatSpeed(averageSpeed ?? metrics.speedBytesPerSecond),
 			size: metrics.totalBytes === undefined
 				? localize('turbofile.progress.bytesUnknown', "已传输：{0}", formatSize(metrics.transferredBytes))
@@ -6185,8 +6208,7 @@ export class TurboFileEditor extends EditorPane {
 			target: tasks.length === 1 ? task.transferTarget ?? '' : localize('turbofile.progress.multipleTargets', "多个目标"),
 			detail,
 			cancelable: hasRunning,
-			canceling: hasRunning && tasks.filter(task => task.status === 'running').every(task => task.cancelRequested),
-			theme: this.container?.classList.contains('is-turbofile-light') ? 'light' : 'dark'
+			canceling: hasRunning && tasks.filter(task => task.status === 'running').every(task => task.cancelRequested)
 		});
 	}
 
@@ -6325,6 +6347,7 @@ export class TurboFileEditor extends EditorPane {
 		}
 
 		task.cancelRequested = true;
+		task.cancelSizeProbe?.();
 		task.detail = '正在取消任务...';
 		this.statusMessage = task.detail;
 		if (task.kind === 'sync' && this.syncPreviewState) {
@@ -6404,9 +6427,10 @@ export class TurboFileEditor extends EditorPane {
 						task.metricsDisplay?.advance();
 					}
 				}
-				if (this.activePage === 'transfer' && !this.isTaskLogVisible) {
+				if (this.activePage === 'transfer') {
 					this.refreshTaskbarMetrics();
-				} else if (this.activePage === 'tasks' || this.isTaskLogVisible) {
+				}
+				if (this.activePage === 'tasks' || this.isTaskLogVisible) {
 					this.refreshTaskLogMetrics();
 				}
 			}, TURBOFILE_TRANSFER_LIVE_TICK_INTERVAL_MS);
@@ -6485,7 +6509,23 @@ export class TurboFileEditor extends EditorPane {
 		if (task.status !== 'running' || task.progressId !== event.progressId) {
 			return;
 		}
-		if (event.phase !== 'complete' && event.phase !== 'prepare') {
+		if (event.state === 'fallback' || event.phase === 'prepare' || event.phase === 'complete') {
+			task.relayDownload = undefined;
+			task.relayWireUpload = undefined;
+		}
+		const switchingRelayLeg = event.state !== 'fallback' && (event.phase === 'relay-download' || event.phase === 'relay-upload')
+			&& task.transferProgressPhase !== event.phase;
+		if (switchingRelayLeg) {
+			task.relayPhaseStartedAt = Date.now();
+			task.transferStartedAt = undefined;
+			task.progress = 0;
+			this.transferMetricsDisplay.reset();
+			task.metricsDisplay?.reset();
+		} else if (event.state === 'fallback') {
+			task.relayPhaseStartedAt = undefined;
+			task.transferProgressPhase = undefined;
+		}
+		if (event.state !== 'fallback' && event.phase !== 'complete' && event.phase !== 'prepare') {
 			task.transferProgressPhase = event.phase;
 		}
 		const activeItem = task.activeTransferItemIndex !== undefined ? task.transferItems?.[task.activeTransferItemIndex] : undefined;
@@ -6538,11 +6578,40 @@ export class TurboFileEditor extends EditorPane {
 		}
 		const now = Date.now();
 		const speedTarget = activeItem ?? task;
-		const wasQuiet = isTurboFileTransferProgressQuiet(speedTarget.lastProgressAt ?? task.startedAt, now);
+		const previousProgressAt = speedTarget.lastProgressAt ?? task.startedAt;
+		const wasQuiet = isTurboFileTransferProgressQuiet(previousProgressAt, now);
 		// Repeated size probes are not new data. They must not keep an obsolete speed alive.
 		if (speedTarget.lastProgressAt === undefined || transferredBytes !== previousVisibleTransferredBytes || semanticChanged) {
 			task.lastProgressAt = now;
 			speedTarget.lastProgressAt = now;
+		}
+		if (switchingRelayLeg || wasQuiet || transferredBytes < previousVisibleTransferredBytes || event.state === 'fallback') {
+			if (switchingRelayLeg && activeItem) {
+				activeItem.transferStartedAt = undefined;
+			}
+			speedTarget.speedBytesPerSecond = 0;
+			speedTarget.speedSamples = [];
+			// A delayed first counter still measures real data over the elapsed interval.
+			// Never carry a rate across a relay leg, reset or protocol fallback.
+			const resumed = wasQuiet && !switchingRelayLeg && event.state !== 'fallback' && transferredBytes > previousVisibleTransferredBytes;
+			speedTarget.lastSampleAt = resumed ? previousProgressAt : now;
+			speedTarget.lastSampleBytes = resumed ? previousVisibleTransferredBytes : transferredBytes;
+		}
+		const received = event.relayWire?.received ?? event.relayDownloadedBytes;
+		if (received !== undefined && !isTerminal && event.state !== 'fallback') {
+			const sampleLink = (previous: TurboFileRelaySample | undefined, bytes: number): TurboFileRelaySample => {
+				const link = !previous || bytes < previous.bytes || isTurboFileTransferProgressQuiet(previous.lastProgressAt, now)
+					? { bytes, lastProgressAt: now, lastSampleAt: previous ? now : task.relayPhaseStartedAt ?? now, lastSampleBytes: previous ? bytes : 0, speedSamples: [], speedBytesPerSecond: 0 }
+					: previous;
+				if (bytes !== link.bytes) {
+					link.lastProgressAt = now;
+					link.bytes = bytes;
+				}
+				link.speedBytesPerSecond = this.calculateTransferSpeed(link, bytes, now);
+				return link;
+			};
+			task.relayDownload = sampleLink(task.relayDownload, received);
+			task.relayWireUpload = event.relayWire ? sampleLink(task.relayWireUpload, event.relayWire.sent) : undefined;
 		}
 		const resetRsyncSpeedSample = isRsyncProgress
 			&& transferredBytes > 0
@@ -6608,7 +6677,7 @@ export class TurboFileEditor extends EditorPane {
 
 		// Steady byte/speed/time changes are painted together by the single 500 ms ticker.
 		// Only first data, recovery and terminal boundaries may bypass that cadence.
-		if (isFirstPositiveBytes || isTerminal || (wasQuiet && transferredBytes !== previousVisibleTransferredBytes)) {
+		if (switchingRelayLeg || isFirstPositiveBytes || isTerminal || (wasQuiet && transferredBytes !== previousVisibleTransferredBytes)) {
 			this.transferMetricsDisplay.advance();
 			task.metricsDisplay?.advance();
 		}
@@ -6631,13 +6700,13 @@ export class TurboFileEditor extends EditorPane {
 		const previousAt = target.lastSampleAt;
 		const previousBytes = target.lastSampleBytes;
 		const previousSpeed = target.speedBytesPerSecond ?? 0;
-		if (previousAt === undefined || previousBytes === undefined || now <= previousAt || transferredBytes < previousBytes) {
+		if (previousAt === undefined || previousBytes === undefined || now < previousAt || transferredBytes < previousBytes) {
 			target.lastSampleAt = now;
 			target.lastSampleBytes = transferredBytes;
 			return previousSpeed;
 		}
 		const elapsed = now - previousAt;
-		if (elapsed < TRANSFER_SPEED_SAMPLE_MIN_INTERVAL_MS && !(previousSpeed <= 0 && transferredBytes > previousBytes)) {
+		if (elapsed === 0 || transferredBytes === previousBytes || (elapsed < TRANSFER_SPEED_SAMPLE_MIN_INTERVAL_MS && previousSpeed > 0)) {
 			return previousSpeed;
 		}
 		target.lastSampleAt = now;
@@ -6840,12 +6909,103 @@ export class TurboFileEditor extends EditorPane {
 		return this.transferAttemptToPlannedStrategy(plan.attempts[0], sourceEndpoint, targetEndpoint);
 	}
 
+	private async measureTransferSelection(task: TurboFileTask, device: TurboFileDevice, items: readonly TurboFileFileItem[]): Promise<void> {
+		const entries = task.transferItems;
+		if (!entries || entries.length !== items.length || !items.length) {
+			return;
+		}
+		let size = 0;
+		let tarBytes = 0;
+		const pending = new Map<string, number>();
+		if (items.some(item => item.directory || item.attrsPending)) {
+			// Give the transfer priority for its first connection, and skip instant renames.
+			await new Promise<void>(resolve => setTimeout(resolve, 100));
+		}
+		for (const [index, item] of items.entries()) {
+			if (task.status !== 'running' || task.cancelRequested) {
+				return;
+			}
+			if (item.type === 'unknown' || item.type === 'symlink') {
+				return;
+			}
+			let entrySize = item.rawSize;
+			if (!item.directory && item.attrsPending) {
+				// A names-only pane has no size for off-screen files. Fetch small batches
+				// from the same parent without rewriting the list or delaying the transfer.
+				if (!item.path) {
+					return;
+				}
+				const windows = this.isWindowsDevice(device);
+				const parent = getPaneParentPath(item.path, windows);
+				if (!parent) {
+					return;
+				}
+				if (!pending.has(item.path)) {
+					const names = items.slice(index, index + 128)
+						.filter(candidate => candidate.attrsPending && !candidate.directory && candidate.path && getPaneParentPath(candidate.path, windows) === parent)
+						.map(candidate => getPathBasename(candidate.path!));
+					const stats = device.id === LOCAL_WINDOWS_DEVICE_ID
+						? await this.sshService.statLocalEntries(parent, names)
+						: await this.sshService.statRemoteEntries(await this.getSshConnectionOptions(device), parent, names);
+					if (task.status !== 'running' || task.cancelRequested) {
+						return;
+					}
+					pending.clear();
+					for (const stat of stats) {
+						pending.set(joinPanePath(parent, stat.name, windows), stat.size);
+					}
+				}
+				entrySize = pending.get(item.path) ?? -1;
+			}
+			let records = 512 + Math.ceil(entrySize / 512) * 512;
+			if (item.directory) {
+				if (!item.path) {
+					return;
+				}
+				const endpoint = await this.toTransferEndpoint(device, item.path);
+				if (task.status !== 'running' || task.cancelRequested) {
+					return;
+				}
+				// One probe at a time, with a separate lifetime from transfer cancellation.
+				const progressId = generateUuid();
+				task.cancelSizeProbe = () => {
+					task.cancelSizeProbe = undefined;
+					void this.sshService.cancelTransfer(progressId).catch(() => undefined);
+				};
+				try {
+					const result = await this.sshService.calculatePathSize(endpoint, { progressId, forTransfer: true, transferProgressId: task.progressId });
+					if (!result.ok || result.tarBytes === undefined || task.status !== 'running' || task.cancelRequested) {
+						return;
+					}
+					entrySize = result.size;
+					records = result.tarBytes;
+				} finally {
+					task.cancelSizeProbe = undefined;
+				}
+			}
+			size += entrySize;
+			tarBytes += records;
+			if (entrySize < 0 || !Number.isSafeInteger(size) || !Number.isSafeInteger(tarBytes)) {
+				return;
+			}
+			if (items.length === 1 || task.activeTransferItemIndex !== undefined) {
+				entries[index].progressSize = { size: entrySize, tarBytes: records };
+			}
+		}
+		// Publish atomically only when every source is accounted for.
+		task.progressSize = { size, tarBytes };
+	}
+
 	private primeTransferTaskStrategy(task: TurboFileTask, sourceDevice: TurboFileDevice, targetDevice: TurboFileDevice, sourceItems: readonly TurboFileFileItem[], targetPath = ''): void {
 		task.transferSource = `${sourceDevice.name} ${sourceItems[0]?.path ?? ''}`;
 		task.transferTarget = targetDevice.name;
 		const sizePolicy = createTurboFileTransferSizePolicy(sourceItems);
 		task.trackTotalBytes = sizePolicy.trackTotalBytes;
 		task.totalBytes = sizePolicy.totalBytes;
+		if (!sizePolicy.trackTotalBytes) {
+			// Start the actual transfer independently. A size probe can fail without failing the copy.
+			void this.measureTransferSelection(task, sourceDevice, sourceItems).catch(() => undefined);
+		}
 		const plannedStrategy = sourceItems.length > 1
 			? this.getPlannedBatchTransferStrategy(sourceDevice, targetDevice, sourceItems, targetPath)
 			: this.getPlannedTransferStrategy(sourceDevice, targetDevice, sourceItems[0], targetPath);
@@ -6924,17 +7084,19 @@ export class TurboFileEditor extends EditorPane {
 			return localize('turbofile.transferFallbackReason', "协议回退：{0}", event.detail || localize('turbofile.transferFallbackNoDetail', "当前协议不可用，正在尝试其他传输协议。"));
 		}
 		const phase = event.phase;
-		const phaseLabel = phase === 'relay-download'
-			? '中转下载'
-			: phase === 'relay-upload'
-				? '中转上传'
-				: phase === 'rsync-direct'
-					? '直连传输'
-					: phase === 'prepare'
-						? '准备传输'
-						: phase === 'complete'
-							? '传输完成'
-							: '正在传输';
+		const phaseLabel = event.relayDownloadedBytes !== undefined || event.relayWire
+			? '中转传输'
+			: phase === 'relay-download'
+				? '中转下载'
+				: phase === 'relay-upload'
+					? '中转上传'
+					: phase === 'rsync-direct'
+						? '直连传输'
+						: phase === 'prepare'
+							? '准备传输'
+							: phase === 'complete'
+								? '传输完成'
+								: '正在传输';
 		const extraParts: string[] = [];
 		if (event.toCheck !== undefined && event.totalChecks !== undefined) {
 			extraParts.push(`to-check ${event.toCheck}/${event.totalChecks}`);
@@ -6956,6 +7118,7 @@ export class TurboFileEditor extends EditorPane {
 		if (task.status === 'canceled' && task.cancelRequested && status !== 'canceled') {
 			return;
 		}
+		task.cancelSizeProbe?.();
 		task.status = status;
 		task.transferProgressBytes ??= task.transferredBytes ?? options.bytes;
 		task.detail = detail;
@@ -8043,8 +8206,22 @@ export class TurboFileEditor extends EditorPane {
 		index.textContent = `${imageIndex + 1} / ${state.images.length}`;
 		info.appendChild(index);
 
-		const name = $('span.turbofile-image-preview-info-name');
-		name.textContent = image.item.name;
+		const fileName = image.item.name;
+		const name = $('button.turbofile-image-preview-info-name') as HTMLButtonElement;
+		name.type = 'button';
+		name.textContent = fileName;
+		name.title = localize('turbofile.copyPreviewName', "点击复制文件名：{0}", fileName);
+		name.setAttribute('aria-label', name.title);
+		name.addEventListener('click', async () => {
+			try {
+				await this.clipboardService.writeText(fileName);
+				name.dataset.copied = localize('turbofile.previewNameCopied', "已复制");
+				getWindow(name).setTimeout(() => delete name.dataset.copied, 1200);
+			} catch (error) {
+				this.showDialogInfo('复制文件名失败', error instanceof Error ? error.message : String(error));
+			}
+		});
+		name.addEventListener('contextmenu', event => this.showPreviewImageContextMenu(event, fileName));
 		info.appendChild(name);
 
 		const dimensions = $('span.turbofile-image-preview-info-dimensions');
@@ -8089,7 +8266,7 @@ export class TurboFileEditor extends EditorPane {
 			}
 			this.appendImagePreviewCanvas(figure, selected, previewSrc, state);
 			figure.addEventListener('pointerdown', event => this.handleImagePreviewPointerDown(event, state));
-			figure.addEventListener('contextmenu', event => this.showPreviewImageContextMenu(event));
+			figure.addEventListener('contextmenu', event => this.showPreviewImageContextMenu(event, selected.item.name));
 			if (state.pixelInspectorVisible) {
 				this.attachImagePreviewPixelInspector(figure, state);
 			}
@@ -9358,14 +9535,15 @@ export class TurboFileEditor extends EditorPane {
 		});
 	}
 
-	private showPreviewImageContextMenu(event: MouseEvent): void {
+	private showPreviewImageContextMenu(event: MouseEvent, fileName: string): void {
 		event.preventDefault();
 		event.stopPropagation();
 		const anchor = new StandardMouseEvent(getWindow(event), event);
 		this.contextMenuService.showContextMenu({
 			getAnchor: () => anchor,
 			getActions: () => [
-				this.menuAction('turbofile.copyPreviewImage', '复制', Codicon.copy, () => { void this.copyPreviewImageToClipboard(); }, this.canCopyPreviewImage())
+				this.menuAction('turbofile.copyPreviewImage', '复制', Codicon.copy, () => { void this.copyPreviewImageToClipboard(); }, this.canCopyPreviewImage()),
+				this.menuAction('turbofile.copyName', localize('turbofile.copyFileName', "复制文件名称"), Codicon.copy, () => this.clipboardService.writeText(fileName))
 			],
 			skipTelemetry: true
 		});
@@ -10782,17 +10960,17 @@ export class TurboFileEditor extends EditorPane {
 		task.cancelRequested = false;
 		task.transferItems = sourceItems.map(item => this.createTransferTaskItem(item));
 		task.speedSamples = [];
-		for (const [index, transferItem] of task.transferItems.entries()) {
-			task.activeTransferItemIndex = index;
+		// movePathsIntoDirectory reports one byte counter for the entire selection.
+		this.primeTransferTaskStrategy(task, device, device, sourceItems, targetDir);
+		task.strategy = strategy;
+		for (const transferItem of task.transferItems) {
 			transferItem.status = 'running';
 			transferItem.startedAt = Date.now();
 			transferItem.progress = 0;
 			transferItem.strategy = strategy;
 		}
 		this.updateTask(task, batch ? `正在移动 ${sourceItems.length} 项到 ${targetLabel}` : `正在移动：${sourceItems[0].name}`, 45, false);
-		// A same-device move is a metadata-only rename: hand the whole selection to one batched
-		// movePathsIntoDirectory (POSIX remote: a single `xargs -0 mv` round trip) instead of issuing one
-		// renamePath round trip per item, which made dragging many files feel like a slow per-file copy.
+		// Keep one round trip for instant renames and for moves across filesystems.
 		let result: Awaited<ReturnType<ITurboFileSshService['movePathsIntoDirectory']>>;
 		const progressId = task.progressId!;
 		const progress = this.sshService.onDynamicTransferProgress(progressId)(event => this.updateTransferProgress(task, event));
@@ -10849,6 +11027,7 @@ export class TurboFileEditor extends EditorPane {
 			this.schedulePostTransferReconcile('move', transferContext);
 			return;
 		}
+		totalBytes = task.progressSize?.size ?? Math.max(totalBytes, task.transferredBytes ?? 0);
 		const trashMetadataFailures = await this.removeMovedTrashMetadata(device, sourceItems);
 		if (trashMetadataFailures.length) {
 			this.finishTask(task, 'error', `移动完成，但清理回收站记录失败 ${trashMetadataFailures.length} 项。`, { bytes: totalBytes, strategy, error: trashMetadataFailures[0] });
@@ -10948,13 +11127,14 @@ export class TurboFileEditor extends EditorPane {
 				}
 
 				completed++;
-				totalBytes += itemBytes;
+				const movedBytes = transferItem?.progressSize?.size ?? Math.max(itemBytes, transferItem?.transferredBytes ?? 0);
+				totalBytes += movedBytes;
 				successfulItems.push(sourceItem);
 				if (transferItem) {
 					transferItem.status = 'success';
 					transferItem.progress = 100;
-					transferItem.transferredBytes = itemBytes;
-					transferItem.totalBytes = Math.max(itemBytes, transferItem.totalBytes);
+					transferItem.transferredBytes = movedBytes;
+					transferItem.totalBytes = Math.max(movedBytes, transferItem.totalBytes);
 					transferItem.strategy = strategy;
 					transferItem.endedAt = Date.now();
 				}
@@ -11988,7 +12168,10 @@ export class TurboFileEditor extends EditorPane {
 			}
 			this.schedulePostTransferReconcile(operation, transferContext);
 			this.applyOptimisticTransferResult(operation, transferContext, items);
-			this.finishTask(task, 'success', `${operation === 'move' ? '剪切传输' : '批量传输'}完成：${result.completed} 项，${formatSize(result.bytes)}。`, { bytes: result.bytes, strategy: result.strategy, durationMs: result.durationMs, averageBytesPerSecond: result.averageBytesPerSecond }, false);
+			// On hosts without process counters the last size probe can precede completion.
+			// Use the complete selection already measured in the background, without a final rescan.
+			const bytes = result.strategy === 'remote-copy' && task.progressSize ? task.progressSize.size : result.bytes;
+			this.finishTask(task, 'success', `${operation === 'move' ? '剪切传输' : '批量传输'}完成：${result.completed} 项，${formatSize(bytes)}。`, { bytes, strategy: result.strategy, durationMs: result.durationMs, averageBytesPerSecond: bytes === result.bytes ? result.averageBytesPerSecond : undefined }, false);
 			return true;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -15853,7 +16036,7 @@ export class TurboFileEditor extends EditorPane {
 		this.taskbarHiddenForTerminal = true;
 		this.terminalRevealInProgress = true;
 		this.render();
-		const title = this.getTerminalTitle(side, device);
+		const title = device.name.trim() || device.host;
 		try {
 			turboFileTerminalPanelHiddenByPageId.delete(pageInstanceId);
 			if (device.id === LOCAL_WINDOWS_DEVICE_ID) {
@@ -15883,7 +16066,7 @@ export class TurboFileEditor extends EditorPane {
 					name: title,
 					icon: Codicon.terminal,
 					isFeatureTerminal: false,
-					customPtyImplementation: (id, cols, rows) => new TurboFileSshTerminalProcess(id, cols, rows, this.sshService, connection, state.path)
+					customPtyImplementation: (id, cols, rows) => new TurboFileSshTerminalProcess(id, cols, rows, this.sshService, connection, state.path, title)
 				}
 			});
 			this.bindTerminalToPage(pageInstanceId, instance);
@@ -16125,10 +16308,6 @@ export class TurboFileEditor extends EditorPane {
 		this.terminalService.setActiveInstance(instance);
 		await this.terminalService.focusInstance(instance);
 		return instance;
-	}
-
-	private getTerminalTitle(side: 'left' | 'right', device: TurboFileDevice): string {
-		return `极速传 ${this.getSideLabel(side)} ${this.getDeviceDisplayLabel(device)}`;
 	}
 
 	private async syncSelectedDirectories(): Promise<void> {
@@ -17911,22 +18090,21 @@ class TurboFileSshTerminalProcess extends BasePty implements ITerminalChildProce
 		rows: number,
 		private readonly sshService: ITurboFileSshService,
 		private readonly connection: Promise<ITurboFileSshConnectionOptions> | ITurboFileSshConnectionOptions,
-		private readonly cwd: string
+		private readonly cwd: string,
+		title: string
 	) {
 		super(id, false);
 		this._lastDimensions.cols = cols;
 		this._lastDimensions.rows = rows;
 		this._properties.cwd = cwd;
 		this._properties.initialCwd = cwd;
-		void Promise.resolve(connection).then(resolvedConnection => {
-			this._properties.title = `极速传 ${resolvedConnection.username}@${resolvedConnection.host}`;
-			this.handleDidChangeProperty({ type: ProcessPropertyType.Title, value: this._properties.title });
-		}, () => undefined);
+		this._properties.title = title;
 	}
 
 	async start(): Promise<ITerminalLaunchError | ITerminalLaunchResult | undefined> {
 		try {
 			const connection = await this.connection;
+			this.handleDidChangeProperty({ type: ProcessPropertyType.Title, value: this._properties.title });
 			const session = await this.sshService.createSshTerminal(connection, this.cwd, this._lastDimensions.cols, this._lastDimensions.rows);
 			this.sessionId = session.sessionId;
 			this._properties.cwd = session.cwd;

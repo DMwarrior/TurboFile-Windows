@@ -8,12 +8,11 @@ import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js'
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { localize } from '../../../../nls.js';
-import { ITurboFileTransferProgressView, ITurboFileTransferSpeedPoint, TURBOFILE_TRANSFER_SPEED_HISTORY_WINDOW_MS } from '../common/turbofileTransferProgressView.js';
+import { ITurboFileTransferProgressView } from '../common/turbofileTransferProgressView.js';
 import { ITurboFileProgressMotion, TurboFileProgressMotion } from '../common/turbofileProgressMotion.js';
 
 export interface ITurboFileTransferProgressDialogData {
 	readonly metrics: ITurboFileTransferProgressView;
-	readonly history: readonly ITurboFileTransferSpeedPoint[];
 	readonly speed: string;
 	readonly size: string;
 	readonly time: string;
@@ -24,7 +23,6 @@ export interface ITurboFileTransferProgressDialogData {
 	readonly detail: string;
 	readonly cancelable: boolean;
 	readonly canceling: boolean;
-	readonly theme: string;
 }
 
 /** A passive renderer: no transport calls, timers, or directory reads. */
@@ -34,7 +32,6 @@ export class TurboFileTransferProgressDialog extends Disposable {
 	private readonly speedLabel = $('.turbofile-transfer-progress-speed-label');
 	private readonly speed = $('.turbofile-transfer-progress-speed');
 	private readonly status = $('.turbofile-transfer-progress-status');
-	private readonly canvas = document.createElement('canvas');
 	private readonly track = $('.turbofile-transfer-progress-track');
 	private readonly fill = $('.turbofile-transfer-progress-fill');
 	private readonly percentage = $('span.turbofile-transfer-progress-percentage');
@@ -51,12 +48,8 @@ export class TurboFileTransferProgressDialog extends Disposable {
 	private motionPlan: ITurboFileProgressMotion | undefined;
 	private progressAnimation: Animation | undefined;
 	private readonly reducedMotion = getWindow(this.element).matchMedia('(prefers-reduced-motion: reduce)');
-	private width = 0;
-	private height = 0;
-	private colors: { accent: string; fill: string; grid: string; text: string } | undefined;
-	private drawn: { history: readonly ITurboFileTransferSpeedPoint[]; width: number; height: number; ratio: number; theme: string } | undefined;
 
-	constructor(close: () => void, cancel: () => void, private readonly formatRate: (speed: number) => string) {
+	constructor(close: () => void, cancel: () => void) {
 		super();
 		this.panel.setAttribute('role', 'dialog');
 		this.panel.setAttribute('aria-label', localize('turbofile.progress.title', "传输进度"));
@@ -83,22 +76,12 @@ export class TurboFileTransferProgressDialog extends Disposable {
 		const body = $('.turbofile-transfer-progress-body');
 		const hero = $('.turbofile-transfer-progress-hero');
 		hero.append(this.speedLabel, this.speed, this.status);
-		const graph = $('.turbofile-transfer-progress-graph');
-		this.canvas.className = 'turbofile-transfer-progress-graph-canvas';
-		this.canvas.setAttribute('role', 'img');
-		const graphDescription = localize('turbofile.progress.graph', "最近 60 秒内的传输速度：横轴表示时间，蓝色折线及淡蓝色阴影的高度表示实际传输速度");
-		this.canvas.setAttribute('aria-label', graphDescription);
-		this.canvas.title = graphDescription;
-		graph.appendChild(this.canvas);
 		this.track.setAttribute('role', 'progressbar');
 		this.track.setAttribute('aria-label', localize('turbofile.progress.title', "传输进度"));
 		this.track.appendChild(this.fill);
 		this.percentage.setAttribute('aria-hidden', 'true');
 		this.fill.appendChild(this.percentage);
-		this._register(addDisposableListener(this.element.ownerDocument, 'visibilitychange', () => {
-			this.updateAnimationState();
-			this.draw();
-		}));
+		this._register(addDisposableListener(this.element.ownerDocument, 'visibilitychange', () => this.updateAnimationState()));
 		const motionPreferenceChanged = () => this.updateAnimationState();
 		this.reducedMotion.addEventListener('change', motionPreferenceChanged);
 		this._register({ dispose: () => this.reducedMotion.removeEventListener('change', motionPreferenceChanged) });
@@ -121,7 +104,7 @@ export class TurboFileTransferProgressDialog extends Disposable {
 		this.cancel.textContent = localize('turbofile.progress.cancel', "取消传输");
 		this._register(addDisposableListener(this.cancel, 'click', cancel));
 		detailRow.append(details, this.cancel);
-		body.append(hero, graph, this.track, stats, detailRow);
+		body.append(hero, this.track, stats, detailRow);
 		this.panel.append(header, body);
 		this.element.appendChild(this.panel);
 		this._register(addDisposableListener(this.element, 'click', event => {
@@ -142,31 +125,6 @@ export class TurboFileTransferProgressDialog extends Disposable {
 				event.stopPropagation();
 			}));
 		}
-		const targetWindow = getWindow(graph);
-		let resizeFrame: number | undefined;
-		const observer = new ResizeObserver(entries => {
-			const size = entries[0]?.contentRect;
-			if (size) {
-				this.width = size.width;
-				this.height = size.height;
-				// Paint the first measured frame immediately. Coalesce later resizes outside layout.
-				if (!this.drawn) {
-					this.draw();
-					return;
-				}
-				resizeFrame ??= targetWindow.requestAnimationFrame(() => {
-					resizeFrame = undefined;
-					this.draw();
-				});
-			}
-		});
-		observer.observe(graph);
-		this._register({ dispose: () => {
-			observer.disconnect();
-			if (resizeFrame !== undefined) {
-				targetWindow.cancelAnimationFrame(resizeFrame);
-			}
-		} });
 	}
 
 	focus(): void {
@@ -174,9 +132,6 @@ export class TurboFileTransferProgressDialog extends Disposable {
 	}
 
 	update(data: ITurboFileTransferProgressDialogData): void {
-		if (this.data?.theme !== data.theme) {
-			this.colors = undefined;
-		}
 		if (this.data && (data.name !== this.data.name || data.source !== this.data.source || data.target !== this.data.target
 			|| data.metrics.totalBytes !== this.data.metrics.totalBytes || data.metrics.elapsedMs < this.data.metrics.elapsedMs)) {
 			this.stopProgressAnimation();
@@ -190,8 +145,6 @@ export class TurboFileTransferProgressDialog extends Disposable {
 		this.status.hidden = metrics.status === 'running' && metrics.percentage !== undefined && !data.canceling;
 		this.percentage.hidden = metrics.percentage === undefined;
 		this.setText(this.percentage, metrics.percentage === undefined ? '' : `${metrics.percentage}%`);
-		this.status.classList.toggle('is-indeterminate', metrics.percentage === undefined);
-		this.status.classList.toggle('is-settling', metrics.status === 'finishing');
 		this.status.classList.toggle('is-error', metrics.status === 'error');
 		this.setText(this.size, data.size);
 		this.setText(this.time, data.time);
@@ -219,7 +172,6 @@ export class TurboFileTransferProgressDialog extends Disposable {
 		this.cancel.hidden = !data.cancelable;
 		this.cancel.disabled = data.canceling;
 		this.setText(this.cancel, data.canceling ? localize('turbofile.progress.canceling', "正在取消…") : localize('turbofile.progress.cancel', "取消传输"));
-		this.draw();
 	}
 
 	private updateAnimationState(): void {
@@ -249,101 +201,6 @@ export class TurboFileTransferProgressDialog extends Disposable {
 		this.progressAnimation?.cancel();
 		this.progressAnimation = undefined;
 		this.motionPlan = undefined;
-	}
-
-	/** Draw at most 120 measured samples, only while attached and visible. */
-	private draw(): void {
-		if (!this.data || !this.element.isConnected || this.element.hidden || this.element.ownerDocument.hidden || this.width <= 0 || this.height <= 0) {
-			return;
-		}
-		const ratio = Math.min(2, getWindow(this.element).devicePixelRatio || 1);
-		const width = Math.round(this.width);
-		const height = Math.round(this.height);
-		if (this.drawn?.history === this.data.history && this.drawn.width === width && this.drawn.height === height
-			&& this.drawn.ratio === ratio && this.drawn.theme === this.data.theme) {
-			return;
-		}
-		if (this.canvas.width !== Math.round(width * ratio) || this.canvas.height !== Math.round(height * ratio)) {
-			this.canvas.width = Math.round(width * ratio);
-			this.canvas.height = Math.round(height * ratio);
-		}
-		const context = this.canvas.getContext('2d');
-		if (!context) {
-			return;
-		}
-		this.drawn = { history: this.data.history, width, height, ratio, theme: this.data.theme };
-		if (!this.colors) {
-			const style = getWindow(this.element).getComputedStyle(this.panel);
-			this.colors = {
-				accent: style.getPropertyValue('--turbofile-progress-accent').trim(),
-				fill: style.getPropertyValue('--turbofile-progress-fill').trim(),
-				grid: style.getPropertyValue('--turbofile-progress-grid').trim(),
-				text: style.getPropertyValue('--turbofile-progress-label').trim()
-			};
-		}
-		context.setTransform(ratio, 0, 0, ratio, 0, 0);
-		context.clearRect(0, 0, width, height);
-		context.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
-		const points = this.data.history;
-		const maximum = Math.max(1024 * 1024, ...points.map(point => point.speedBytesPerSecond));
-		const magnitude = 10 ** Math.floor(Math.log10(maximum));
-		const ceiling = Math.ceil(maximum / magnitude / 2) * magnitude * 2;
-		const left = Math.max(68, context.measureText(this.formatRate(ceiling)).width + 10);
-		const top = 8;
-		const right = Math.max(left + 1, width - 8);
-		const bottom = Math.max(top + 1, height - 24);
-		context.textAlign = 'right';
-		context.textBaseline = 'middle';
-		for (const fraction of [0, 0.5, 1]) {
-			const y = bottom - fraction * (bottom - top);
-			context.strokeStyle = this.colors.grid;
-			context.lineWidth = 1;
-			context.beginPath();
-			context.moveTo(left, Math.round(y) + 0.5);
-			context.lineTo(right, Math.round(y) + 0.5);
-			context.stroke();
-			context.fillStyle = this.colors.text;
-			context.fillText(this.formatRate(ceiling * fraction), left - 8, y);
-		}
-		const last = points[points.length - 1]?.elapsedMs ?? 0;
-		// Time, never completion percentage, determines the horizontal position.
-		// Leave future time blank initially, then scroll the bounded history left.
-		const span = TURBOFILE_TRANSFER_SPEED_HISTORY_WINDOW_MS;
-		const first = Math.max(0, last - span);
-		const x = (point: ITurboFileTransferSpeedPoint) => left + (point.elapsedMs - first) / span * (right - left);
-		const y = (point: ITurboFileTransferSpeedPoint) => bottom - Math.min(1, point.speedBytesPerSecond / ceiling) * (bottom - top);
-		if (points.length > 0) {
-			context.save();
-			context.beginPath();
-			context.rect(left, top, right - left, bottom - top);
-			context.clip();
-			context.beginPath();
-			context.moveTo(x(points[0]), bottom);
-			for (const point of points) {
-				context.lineTo(x(point), y(point));
-			}
-			context.lineTo(x(points[points.length - 1]), bottom);
-			context.closePath();
-			context.fillStyle = this.colors.fill;
-			context.fill();
-			context.beginPath();
-			for (const [index, point] of points.entries()) {
-				if (index === 0) {
-					context.moveTo(x(point), y(point));
-				} else {
-					context.lineTo(x(point), y(point));
-				}
-			}
-			context.strokeStyle = this.colors.accent;
-			context.lineWidth = 1.5;
-			context.stroke();
-			context.restore();
-		}
-		context.fillStyle = this.colors.text;
-		context.textAlign = 'left';
-		context.fillText(localize('turbofile.progress.graphSeconds', "{0} 秒", Math.floor(first / 1000)), left, height - 7);
-		context.textAlign = 'right';
-		context.fillText(localize('turbofile.progress.graphSeconds', "{0} 秒", Math.floor((first + span) / 1000)), right, height - 7);
 	}
 
 	private setText(element: HTMLElement, text: string): void {

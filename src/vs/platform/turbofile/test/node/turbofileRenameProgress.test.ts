@@ -107,7 +107,7 @@ suite('TurboFileRenameProgress', () => {
 			result: true,
 			calls: [
 				{ kind: 'mutation', progressId: 'cut' }, { kind: 'ssh', progressId: 'cut' },
-				{ kind: 'exec', progressId: 'cut', command: `${buildPosixMoveProgressFunction()}; mkdir -p '/target' && tf_run_move mv -f '/source/file.txt' '/target/file.txt'` },
+				{ kind: 'exec', progressId: 'cut', command: `${buildPosixMoveProgressFunction(true)}; mkdir -p '/target' && tf_run_move mv -f '/source/file.txt' '/target/file.txt'` },
 				{ kind: 'cleanup', progressId: 'cut' }
 			],
 			progress: [{ phase: 'transfer', strategy: 'remote-copy' }, { phase: 'complete', strategy: 'remote-copy', state: 'completed' }]

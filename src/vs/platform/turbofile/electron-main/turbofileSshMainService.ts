@@ -4,12 +4,12 @@
  *--------------------------------------------------------------------------------------------*/
 
 import type { ConnectConfig } from 'ssh2';
-import { createReadStream, createWriteStream, existsSync, promises as fsp } from 'fs';
+import { createReadStream, existsSync, promises as fsp } from 'fs';
 import { basename, dirname, join } from 'node:path';
-import { networkInterfaces, platform, tmpdir, userInfo } from 'node:os';
+import { availableParallelism, freemem, networkInterfaces, platform, tmpdir, userInfo } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { connect as connectTcp, Socket } from 'node:net';
 import { performance } from 'node:perf_hooks';
@@ -36,7 +36,8 @@ import { ITurboFilePreparedDirectRouteSnapshot, TurboFilePreparedDirectRouteCach
 import { ITurboFileDeviceMonitorSnapshot } from '../common/turbofileDeviceMonitor.js';
 import { TurboFileDeviceMonitor } from '../node/turbofileDeviceMonitor.js';
 import { TurboFileSshHandshakeQueue } from '../node/turbofileSshHandshakeQueue.js';
-import { tryReadTurboFileWindowsDirectory } from '../node/turbofileWindowsDirectory.js';
+import { copyTurboFileLocalFile, relayTurboFileChunks, turboFileDirectoryPollDelay, TurboFileProgressScans, turboFileSftpWindow, turboFileTarListBlocks, TurboFileTarPayloadCounter } from '../node/turbofileTransferResources.js';
+import { fitsTurboFileTarBudget, measureTurboFileDirectory, measureTurboFileProgressSize, tryMeasureTurboFileWindowsDirectory, tryReadTurboFileWindowsDirectory, tryScanTurboFileUpload } from '../node/turbofileWindowsDirectory.js';
 import { TurboFileBmpThumbnails } from '../node/turbofileBmpThumbnails.js';
 import { readLocalSearchDirectory, TurboFileDeviceSearch, turboFilePosixSearchScript } from '../node/turbofileDeviceSearch.js';
 import type { ITurboFileDeviceSearchRequest, ITurboFileDeviceSearchUpdate } from '../common/turbofile.js';
@@ -129,7 +130,6 @@ const SFTP_POOL_MAX_PENDING_CONNECTIONS = 2;
 const SFTP_DIRECTORY_MKDIR_BATCH_SIZE = 256;
 const LOCAL_DIRECTORY_STAT_CONCURRENCY = 64;
 const LOCAL_COPY_DIRECTORY_CONCURRENCY = 16;
-const LOCAL_COPY_FILE_HIGH_WATER_MARK = 1024 * 1024;
 const BATCH_TRANSFER_WORKERS = 16;
 const BATCH_TRANSFER_DIRECTORY_WORKERS = 4;
 const RSYNC_RELAY_BIND_HOST = '127.0.0.1';
@@ -166,12 +166,22 @@ const TURBOFILE_REVERSE_RSYNC_WORKERS = 4;
 // Keep the established high-throughput ceiling. Stability is enforced by the device scheduler,
 // bounded manifests, channel timeouts, and per-chunk retries rather than throttling the data path.
 const LOCAL_PARALLEL_TAR_CHUNK_COUNT = 12;
+
+// A tar worker starts tar, ssh and sometimes zstd. Leave CPU and memory for the desktop.
+// Sample once per pool, never per file or per block.
+function localTransferWorkerLimit(requested: number, cores = availableParallelism(), freeBytes = freemem(), ioBound = false): number {
+	const memoryLimit = freeBytes < 1024 ** 3 ? 1 : freeBytes < 2 * 1024 ** 3 ? 2 : freeBytes < 4 * 1024 ** 3 ? 4 : requested;
+	return Math.max(1, Math.min(requested, ioBound ? cores * 2 : Math.floor(cores / 2), memoryLimit));
+}
+
 const LOCAL_PARALLEL_TAR_MIN_ENTRIES = 8;
 const LOCAL_PARALLEL_TAR_CHUNK_RETRIES = 2;
 const LOCAL_TAR_ZSTD_LEVEL = 3;
-const LOCAL_WARM_SCP_MAX_BYTES = 8 * 1024 * 1024;
+// Reuse an idle task channel for medium files too. The SCP reader still pauses at 4 MiB.
+const LOCAL_WARM_SCP_MAX_BYTES = 32 * 1024 * 1024;
 const LOCAL_WARM_TAR_MAX_BYTES = 16 * 1024 * 1024;
 const LOCAL_WARM_TAR_SCAN_BUDGET_MS = 25;
+const LOCAL_NATIVE_TAR_SCAN_BUDGET_MS = 75;
 const LOCAL_WARM_TAR_MAX_VISITED_DIRECTORIES = 64;
 const LOCAL_TAR_CHARSET_DETECTION_TIMEOUT_MS = 1000;
 const LOCAL_WARM_TAR_CHARSET_WAIT_MS = 10;
@@ -232,6 +242,8 @@ interface ISSHExecStream {
 	off(event: 'close', listener: (code: number | null, signal: string | null) => void): ISSHExecStream;
 	off(event: 'drain', listener: () => void): ISSHExecStream;
 	off(event: 'error', listener: (err: Error) => void): ISSHExecStream;
+	pause(): void;
+	resume(): void;
 	write(data: Buffer | string): boolean;
 	end(data?: Buffer | string, callback?: () => void): void;
 	close?(): void;
@@ -395,6 +407,7 @@ interface ILocalDirectoryTransferPlan {
 	readonly directories: string[];
 	readonly files: ILocalDirectoryTransferFile[];
 	readonly totalBytes: number;
+	readonly tarBytes: number;
 }
 
 interface IRemoteDirectoryTransferFile {
@@ -407,6 +420,7 @@ interface IRemoteDirectoryTransferPlan {
 	readonly directories: string[];
 	readonly files: IRemoteDirectoryTransferFile[];
 	readonly totalBytes: number;
+	readonly tarBytes: number;
 }
 
 interface ITarBatchPlan {
@@ -633,6 +647,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	private terminalSessionSequence = 1;
 	private readonly terminalSessions = new Map<string, ITurboFileSshTerminalMainSession>();
 	private readonly transferProgressEmitters = new Map<string, Emitter<ITurboFileTransferProgressEvent>>();
+	private readonly progressScans = new TurboFileProgressScans();
 	private readonly transferProgressSnapshots = new Map<string, ITransferProgressSnapshot>();
 	private readonly sftpMoveReceipts = new Map<string, ISftpMoveReceipt>();
 	private readonly batchMoveSnapshots = new Map<string, ReadonlyMap<string, ITurboFileMoveSnapshot>>();
@@ -1462,10 +1477,14 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				durationMs: Date.now() - startedAt
 			};
 			return result;
+		} finally {
+			if (request.progressId) {
+				this.progressScans.finish(request.progressId);
+			}
 		}
 	}
 
-	private async transferFileCore(request: ITurboFileTransferRequest, preserveDirectErrors = false, preparedDirectRoute?: IPreparedDirectRoute): Promise<ITurboFileTransferResult> {
+	private async transferFileCore(request: ITurboFileTransferRequest, preserveDirectErrors = false, preparedDirectRoute?: IPreparedDirectRoute, sizeGroupId = request.progressId): Promise<ITurboFileTransferResult> {
 		const strategy = getTransferStrategy(request.source, request.target);
 		const startedAt = Date.now();
 		try {
@@ -1540,7 +1559,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				};
 				if (stat.isDirectory()) {
 					this.fireTransferProgress(request, 0, bytes, 'transfer', 'Scanning and uploading directory over SFTP.', true, { strategy: 'sftp-upload' });
-					await this.uploadDirectoryConcurrent(request.target, request.source.path, request.target.path, onTotal, onDelta, request.progressId);
+					await this.uploadDirectoryConcurrent(request.target, request.source.path, request.target.path, onTotal, onDelta, request.progressId, sizeGroupId);
 				} else {
 					await this.withSftp(request.target, async sftp => {
 						this.throwIfTransferCanceled(request.progressId);
@@ -1607,7 +1626,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				};
 				if (sourceType === 'directory') {
 					this.fireTransferProgress(request, 0, bytes, 'transfer', 'Scanning and downloading directory over SFTP.', true, { strategy: 'sftp-download' });
-					await this.downloadDirectoryConcurrent(request.source, request.source.path, request.target.path, onTotal, onDelta, request.progressId);
+					await this.downloadDirectoryConcurrent(request.source, request.source.path, request.target.path, onTotal, onDelta, request.progressId, sizeGroupId);
 				} else {
 					await this.withSftp(request.source, async sftp => {
 						this.throwIfTransferCanceled(request.progressId);
@@ -1722,7 +1741,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				const directResult = await this.trySshToSshTransferAttempt(attempt, effectiveRequest, startedAt, attempt.route === 'direct' ? selectedPreparedRoute?.route : undefined);
 				this.throwIfTransferCanceled(request.progressId);
 				if (directResult?.ok) {
-					// Cached relays report download + upload work; the result retains logical file bytes.
+					// Progress and completion both use logical file bytes, including cached relays.
 					const progressBytes = Math.max(directResult.bytes, this.transferProgressSnapshots.get(request.progressId ?? '')?.lastBytes ?? 0);
 					this.fireTransferProgress(request, progressBytes, progressBytes, 'complete', `${formatTransferStrategyName(directResult.strategy)} completed.`, true, { strategy: directResult.strategy });
 					this.clearRemoteDirectoryListingCache(request.target);
@@ -2270,7 +2289,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				this.fireTransferProgress(request, bytes > 0 ? Math.min(archiveBytes, bytes) : archiveBytes, bytes, 'transfer', 'Tar upload in progress.', false, { strategy: 'tar-upload' });
 			};
 			this.markTransferDataStarted(request.progressId);
-			await this.runLocalDirectoryTarUpload(request.source.path, request.target, request.progressId, onArchiveDelta);
+			await this.runLocalDirectoryTarUpload(request.source.path, request.target, request.progressId, onArchiveDelta, bytes);
 			this.throwIfTransferCanceled(request.progressId);
 			const resultBytes = Math.max(bytes, archiveBytes);
 			this.fireTransferProgress(request, resultBytes, bytes, 'complete', 'Tar upload completed.', true, { strategy: 'tar-upload' });
@@ -2316,7 +2335,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				this.fireTransferProgress(request, bytes > 0 ? Math.min(archiveBytes, bytes) : archiveBytes, bytes, 'transfer', 'Tar download in progress.', false, { strategy: 'tar-download' });
 			};
 			this.markTransferDataStarted(request.progressId);
-			await this.runRemoteDirectoryTarDownload(request.source, request.target.path, request.progressId, onArchiveDelta);
+			await this.runRemoteDirectoryTarDownload(request.source, request.target.path, request.progressId, onArchiveDelta, bytes);
 			this.throwIfTransferCanceled(request.progressId);
 			const resultBytes = Math.max(bytes, archiveBytes);
 			this.fireTransferProgress(request, resultBytes, bytes, 'complete', 'Tar download completed.', true, { strategy: 'tar-download' });
@@ -2334,14 +2353,15 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	private async runLocalDirectoryTarUpload(localDirectory: string, target: ITurboFileTransferEndpoint, progressId: string | undefined, onArchiveDelta?: (delta: number) => void): Promise<void> {
+	private async runLocalDirectoryTarUpload(localDirectory: string, target: ITurboFileTransferEndpoint, progressId: string | undefined, onArchiveDelta: ((delta: number) => void) | undefined, expectedBytes: number): Promise<void> {
 		if (target.kind !== 'ssh' || !target.connection) {
 			throw new Error('Missing SSH target.');
 		}
 		const startAttempt = createTarRetryProgressReporter(onArchiveDelta);
 		const localTarRoot = await this.createLocalTarRootAliasIfNeeded(localDirectory);
 		try {
-			if (await this.isWarmLocalTarCandidate(localTarRoot.path, progressId)
+			const checkNativeBudget = expectedBytes < LOCAL_WARM_TAR_MAX_BYTES && !!this.getReadyTaskSftpSession(this.getDirectorySftpSessionKey(target.connection));
+			if (await this.isWarmLocalTarCandidate(localTarRoot.path, progressId, { checkNativeBudget })
 				&& await this.runWarmLocalTarUpload(['-cf', '-', '-C', localTarRoot.path, '.'], target, buildTarExtractToExactDirectoryCommand(target.path), progressId, startAttempt())) {
 				return;
 			}
@@ -2389,12 +2409,29 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	private async runRemoteDirectoryTarDownload(source: ITurboFileTransferEndpoint, localDirectory: string, progressId: string | undefined, onArchiveDelta?: (delta: number) => void): Promise<void> {
+	private async runRemoteDirectoryTarDownload(source: ITurboFileTransferEndpoint, localDirectory: string, progressId: string | undefined, onArchiveDelta: (delta: number) => void, expectedBytes: number): Promise<void> {
 		if (source.kind !== 'ssh' || !source.connection) {
 			throw new Error('Missing SSH source.');
 		}
+		const startAttempt = createTarRetryProgressReporter(onArchiveDelta);
+		const command = buildTarCreateFromDirectoryCommand(source.path);
+		const args = ['-xf', '-', '-C', localDirectory];
+		const lease = expectedBytes > 0 && expectedBytes < LOCAL_WARM_TAR_MAX_BYTES ? this.acquireReadyTransferSession(source, progressId) : undefined;
+		if (lease) {
+			try {
+				await this.pipeRemoteTarDownload(lease, command, args, progressId, startAttempt());
+				return;
+			} catch (error) {
+				this.throwIfTransferCanceled(progressId);
+				if (error instanceof TurboFileTransferCanceledError || !shouldContinueTurboFileTransferPlan(classifyTurboFileTransferFailure(error))) {
+					throw error;
+				}
+			} finally {
+				lease.release();
+			}
+		}
 		try {
-			await this.runNativeLocalTarDownload(source.connection, buildTarCreateFromDirectoryCommand(source.path), ['-xf', '-', '-C', localDirectory], progressId, onArchiveDelta);
+			await this.runNativeLocalTarDownload(source.connection, command, args, progressId, startAttempt());
 			return;
 		} catch (error) {
 			if (error instanceof TurboFileTransferCanceledError || this.isTransferCanceled(progressId)) {
@@ -2410,10 +2447,11 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			throw new Error(configResult.message);
 		}
 
-		await this.pipeRemoteTarDownload(configResult.config, buildTarCreateFromDirectoryCommand(source.path), ['-xf', '-', '-C', localDirectory], progressId, onArchiveDelta);
+		await this.pipeRemoteTarDownload(configResult.config, command, args, progressId, startAttempt());
 	}
 
-	private async pipeRemoteTarDownload(config: ConnectConfig, command: string, tarArgs: string[], progressId: string | undefined, onArchiveDelta?: (delta: number) => void, remoteInput?: Uint8Array): Promise<void> {
+	private async pipeRemoteTarDownload(config: (ConnectConfig & { readonly session?: never }) | IRemoteDirectorySftpSessionLease, command: string, tarArgs: string[], progressId: string | undefined, onArchiveDelta?: (delta: number) => void, remoteInput?: Uint8Array): Promise<void> {
+		const borrowed = config.session;
 		let client: ISSHClient | undefined;
 		let sourceStream: { readonly stream: ISSHExecStream; readonly close: Promise<void> } | undefined;
 		let tarProcess: ReturnType<typeof spawn> | undefined;
@@ -2421,14 +2459,14 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			await Promise.allSettled([
 				tarProcess ? killLocalProcessTree(tarProcess) : Promise.resolve(),
 				abortSshExecStreamAndWait(sourceStream?.stream),
-				client ? abortSshClientAndWait(client) : Promise.resolve()
+				borrowed ? this.abortDirectorySftpSessionAndWait(borrowed) : client ? abortSshClientAndWait(client) : Promise.resolve()
 			]);
 		};
 		try {
 			await this.runNativeTransferWithWatchdog(progressId, async (reportActivity, ensureActive) => {
-				client = await this.connect(config, progressId);
+				client = config.session ? config.session.client : await this.connect(config, progressId);
 				ensureActive();
-				sourceStream = await this.openRemoteCommandStream(client, command, 'tar download create', false, progressId);
+				sourceStream = await this.openRemoteCommandStream(client, command, 'tar download create', false, progressId, borrowed ? WARM_TRANSFER_CHANNEL_OPEN_TIMEOUT_MS : undefined);
 				const charsetArgs = await this.getLocalTarCharsetArgs();
 				ensureActive();
 				tarProcess = spawn('tar.exe', [...charsetArgs, ...tarArgs], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -2445,7 +2483,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				]);
 			}, abort);
 		} finally {
-			client?.end();
+			if (!borrowed) {
+				client?.end();
+			}
 		}
 	}
 
@@ -2477,7 +2517,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		};
 	}
 
-	private async isWarmLocalTarCandidate(localRoot: string, progressId: string | undefined, unknownNames?: readonly string[], knownDirectoryNames: readonly string[] = [], knownFileNames: readonly string[] = []): Promise<boolean> {
+	private async isWarmLocalTarCandidate(localRoot: string, progressId: string | undefined, options: { batch?: ITarBatchPlan; checkNativeBudget?: boolean }): Promise<boolean> {
+		const { unknownNames, directoryNames: knownDirectoryNames = [], fileNames: knownFileNames = [] } = options.batch ?? {};
 		let entryCount = 0;
 		let totalBytes = 0;
 		let visitedDirectoryCount = 0;
@@ -2634,7 +2675,21 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				}
 			}
 			if (!hasExplicitRoots) {
-				return inspectDirectory('');
+				const small = await inspectDirectory('');
+				if (small || !options.checkNativeBudget || entryCount < LOCAL_PARALLEL_TAR_MIN_ENTRIES || !hasScanBudget()) {
+					return small;
+				}
+				// Eight small files used to start up to twelve separate SSH processes.
+				// Allow for Windows process startup, but bound the native walk by time, entries and size.
+				const controller = new AbortController();
+				const unregister = this.registerTransferCancelHandler(progressId, () => controller.abort());
+				try {
+					const fits = await fitsTurboFileTarBudget(app?.getAppPath(), localRoot, LOCAL_WARM_TAR_MAX_BYTES, LOCAL_NATIVE_TAR_SCAN_BUDGET_MS, controller.signal);
+					this.throwIfTransferCanceled(progressId);
+					return fits;
+				} finally {
+					unregister();
+				}
 			}
 			return hasScanBudget() && entryCount < LOCAL_PARALLEL_TAR_MIN_ENTRIES && totalBytes < LOCAL_WARM_TAR_MAX_BYTES;
 		} catch (error) {
@@ -2864,7 +2919,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const preparePromise = this.runNativeSshCommand(connection, sshTool, prepareRemoteCommand, progressId);
 		let entries: readonly string[];
 		try {
-			entries = await this.collectLocalTarRelativeEntries(localDirectory);
+			entries = await this.collectLocalTarRelativeEntries(localDirectory, undefined, [], [], progressId);
 		} catch (error) {
 			await preparePromise.catch(() => undefined);
 			throw error;
@@ -2882,7 +2937,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const preparePromise = this.runNativeSshCommand(connection, sshTool, prepareRemoteCommand, progressId);
 		let entries: readonly string[];
 		try {
-			entries = await this.collectLocalTarRelativeEntries(localDirectory);
+			entries = await this.collectLocalTarRelativeEntries(localDirectory, undefined, [], [], progressId);
 		} catch (error) {
 			await preparePromise.catch(() => undefined);
 			throw error;
@@ -2970,13 +3025,13 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		try {
 			const sshTool = await resolveLocalSshTool();
 			await fsp.mkdir(tempRoot, { recursive: true });
-			const chunks = await this.writeLocalTarChunkLists(tempRoot, entries);
+			const chunks = await this.writeLocalTarChunkLists(tempRoot, entries, progressId);
 			if (chunks.length < 2) {
 				throw new Error('Parallel tar upload needs at least two chunks.');
 			}
 			await this.awaitTarPrepare(connection, sshTool, prepareRemoteCommand, preparePromise, progressId);
 			await this.prepareParallelTarParentDirectories(connection, sshTool, targetDirectory, entries, progressId);
-			await runTurboFileParallelTarTasks(chunks, chunks.length, (chunk, shouldStop) => this.runNativeLocalTarUploadChunkWithRetry(localRoot, chunk, connection, sshTool, extractRemoteCommand, progressId, onArchiveDelta, shouldStop));
+			await runTurboFileParallelTarTasks(chunks, localTransferWorkerLimit(chunks.length), (chunk, shouldStop) => this.runNativeLocalTarUploadChunkWithRetry(localRoot, chunk, connection, sshTool, extractRemoteCommand, progressId, onArchiveDelta, shouldStop));
 		} finally {
 			await preparePromise?.catch(() => undefined);
 			await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -2989,13 +3044,13 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			const sshTool = await resolveLocalSshTool();
 			const zstdTool = await resolveLocalZstdTool();
 			await fsp.mkdir(tempRoot, { recursive: true });
-			const chunks = await this.writeLocalTarChunkLists(tempRoot, entries);
+			const chunks = await this.writeLocalTarChunkLists(tempRoot, entries, progressId);
 			if (chunks.length < 2) {
 				throw new Error('Parallel tar upload needs at least two chunks.');
 			}
 			await this.awaitTarPrepare(connection, sshTool, prepareRemoteCommand, preparePromise, progressId);
 			await this.prepareParallelTarParentDirectories(connection, sshTool, targetDirectory, entries, progressId);
-			await runTurboFileParallelTarTasks(chunks, chunks.length, chunk => this.runNativeLocalTarZstdUploadChunk(localRoot, chunk, connection, sshTool, zstdTool, extractRemoteCommand, progressId, onArchiveDelta));
+			await runTurboFileParallelTarTasks(chunks, localTransferWorkerLimit(chunks.length), chunk => this.runNativeLocalTarZstdUploadChunk(localRoot, chunk, connection, sshTool, zstdTool, extractRemoteCommand, progressId, onArchiveDelta));
 		} finally {
 			await preparePromise?.catch(() => undefined);
 			await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -3028,8 +3083,29 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	private async collectLocalTarRelativeEntries(localRoot: string, unknownNames?: readonly string[], knownDirectoryNames: readonly string[] = [], knownFileNames: readonly string[] = []): Promise<string[]> {
+	private async scanUploadTree(root: string, progressId: string | undefined, accept: Parameters<typeof tryScanTurboFileUpload>[3]): Promise<boolean> {
+		this.throwIfTransferCanceled(progressId);
+		const controller = new AbortController();
+		const unregister = this.registerTransferCancelHandler(progressId, () => controller.abort());
+		try {
+			const complete = await tryScanTurboFileUpload(app?.getAppPath(), root, controller.signal, accept);
+			this.throwIfTransferCanceled(progressId);
+			return complete;
+		} finally {
+			unregister();
+		}
+	}
+
+	private async collectLocalTarRelativeEntries(localRoot: string, unknownNames?: readonly string[], knownDirectoryNames: readonly string[] = [], knownFileNames: readonly string[] = [], progressId?: string): Promise<string[]> {
 		const entries: string[] = [];
+		if (!unknownNames && !knownDirectoryNames.length && !knownFileNames.length) {
+			if (await this.scanUploadTree(localRoot, progressId, (relative, type) => {
+				if (type !== 'D') { entries.push(relative); }
+			})) {
+				return entries;
+			}
+			entries.length = 0;
+		}
 		const directoryQueue = knownDirectoryNames.map(normalizeTarListPath);
 		const inspectDirectory = async (relativeDir: string): Promise<string[]> => {
 			const fullDir = relativeDir ? join(localRoot, ...relativeDir.split('/')) : localRoot;
@@ -3211,24 +3287,28 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		return Buffer.from(iconv.default.encode(`${entries.join('\0')}\0`, encoding));
 	}
 
-	private async writeLocalTarChunkLists(tempRoot: string, entries: readonly string[]): Promise<ILocalTarChunk[]> {
+	private async writeLocalTarChunkLists(tempRoot: string, entries: readonly string[], progressId?: string): Promise<ILocalTarChunk[]> {
 		const chunkCount = Math.min(LOCAL_PARALLEL_TAR_CHUNK_COUNT, entries.length);
-		const chunks = Array.from({ length: chunkCount }, () => [] as string[]);
-		for (const [index, entry] of entries.entries()) {
-			chunks[index % chunkCount].push(entry);
-		}
-		return Promise.all(chunks
-			.filter(chunk => chunk.length > 0)
-			.map(async (chunk, index) => {
-				const listPath = join(tempRoot, `chunk-${String(index).padStart(2, '0')}.lst`);
-				await fsp.writeFile(listPath, await this.createLocalTarListBuffer(chunk));
-				return { listPath, entryCount: chunk.length };
+		const chunks = Array.from({ length: chunkCount }, (_, index) => ({
+			index,
+			listPath: join(tempRoot, `chunk-${String(index).padStart(2, '0')}.lst`),
+			entryCount: Math.ceil((entries.length - index) / chunkCount)
+		}));
+		await runTurboFileParallelTarTasks(chunks, localTransferWorkerLimit(2), async chunk => {
+			await fsp.writeFile(chunk.listPath, turboFileTarListBlocks(entries, chunk.index, chunkCount, block => {
+				this.throwIfTransferCanceled(progressId);
+				return this.createLocalTarListBuffer(block);
 			}));
+		});
+		return chunks;
 	}
 
-	private async writeLocalTarListFile(tempRoot: string, names: readonly string[]): Promise<string> {
+	private async writeLocalTarListFile(tempRoot: string, names: readonly string[], progressId?: string): Promise<string> {
 		const listPath = join(tempRoot, 'items.lst');
-		await fsp.writeFile(listPath, await this.createLocalTarListBuffer(names.map(name => normalizeTarListPath(name))));
+		await fsp.writeFile(listPath, turboFileTarListBlocks(names, 0, 1, block => {
+			this.throwIfTransferCanceled(progressId);
+			return this.createLocalTarListBuffer(block);
+		}, normalizeTarListPath));
 		return listPath;
 	}
 
@@ -3379,7 +3459,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 		const localStat = await fsp.stat(request.source.path);
 		const recursive = localStat.isDirectory();
-		if (!recursive && localStat.size < LOCAL_WARM_SCP_MAX_BYTES) {
+		if (!recursive && localStat.size <= LOCAL_WARM_SCP_MAX_BYTES) {
 			if (await this.tryWarmLocalScpUpload(request, localStat.size, onProgress)) {
 				return;
 			}
@@ -3449,7 +3529,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		await ensureLocalParentDirectory(request.target.path);
 		const sourceType = request.sourceType ?? await this.withDirectorySftp(request.source, async sftp => getFileTypeFromStats(await this.remoteStat(sftp, request.source.path)), request.progressId).catch(() => 'unknown' as TurboFileFileType);
 		const recursive = sourceType === 'directory';
-		if (sourceType === 'file' && bytes < LOCAL_WARM_SCP_MAX_BYTES) {
+		if (sourceType === 'file' && bytes <= LOCAL_WARM_SCP_MAX_BYTES) {
 			if (await this.tryWarmLocalScpDownload(request, bytes, onProgress)) {
 				return;
 			}
@@ -3582,7 +3662,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		let lastActivityAt = Date.now();
 		const reportActivity = (): void => { lastActivityAt = Date.now(); };
 		const stopGrowthTiming = recursive
-			? this.beginTransferGrowthTiming(progressId, () => getLocalPathSize(localPath), initialLocalSize, expectedBytes, onProgress, 1000, 500, 1000, reportActivity)
+			? this.beginTransferGrowthTiming(progressId, () => getLocalPathSize(localPath), initialLocalSize, expectedBytes, onProgress, 1000, 500, 1000, reportActivity, true)
 			: this.beginTransferGrowthTiming(progressId, () => fsp.stat(localPath).then(stat => stat.size), initialLocalSize, expectedBytes, onProgress, undefined, undefined, undefined, reportActivity);
 		try {
 			if (recursive) {
@@ -3670,7 +3750,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			void closePromise.catch(() => undefined);
 			const stat = await fsp.stat(localPath);
 			const totalBytes = stat.size;
-			if (maximumBytes !== undefined && totalBytes >= maximumBytes) {
+			if (maximumBytes !== undefined && totalBytes > maximumBytes) {
 				throw new Error(`SCP warm upload exceeded its ${maximumBytes}-byte limit.`);
 			}
 			void expectedBytes;
@@ -3815,7 +3895,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 
 			await waitForStage(writeScpData(stream, Buffer.from([0])), controlTimeoutMs, 'download request write');
 			const header = await waitForStage(readScpFileHeader(reader, stream), controlTimeoutMs, 'download header');
-			if (maximumBytes !== undefined && header.size >= maximumBytes) {
+			if (maximumBytes !== undefined && header.size > maximumBytes) {
 				throw new Error(`SCP warm download exceeded its ${maximumBytes}-byte limit.`);
 			}
 			const totalBytes = header.size;
@@ -4059,6 +4139,10 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				message
 			}], startedAt, request.progressId, canceled);
 			return result;
+		} finally {
+			if (request.progressId) {
+				this.progressScans.finish(request.progressId);
+			}
 		}
 	}
 
@@ -4184,7 +4268,16 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		if (explicit > 0) {
 			return explicit;
 		}
-		return items.reduce((sum, item) => sum + Math.max(0, item.expectedBytes ?? 0), 0);
+		// A subtotal for listed files must never cap a batch that also contains
+		// unmeasured folders. The renderer resolves the complete selection separately.
+		let total = 0;
+		for (const item of items) {
+			if (item.expectedBytes === undefined || item.expectedBytes < 0 || (item.sourceType !== 'file' && item.expectedBytes === 0)) {
+				return 0;
+			}
+			total += item.expectedBytes;
+		}
+		return total;
 	}
 
 	private getInitialBatchTransferAttempt(request: ITurboFileBatchTransferRequest, items: readonly ITurboFileBatchTransferItem[]): ITurboFileTransferAttempt | undefined {
@@ -4392,6 +4485,12 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			this.markTransferDataStarted(request.progressId);
 			await this.runCancelableLocalCommand('sh', ['-c', plan.command], {
 				input: plan.input,
+				onStderr: createRemoteCopyProgressReader(bytes => {
+					if (bytes > transferredBytes) {
+						transferredBytes = bytes;
+						this.fireTransferProgress(request, bytes, totalBytes, 'transfer', 'Moving locally.', false, { strategy: 'local-copy' });
+					}
+				}),
 				inactivityTimeoutMs: REMOTE_DIRECTORY_READ_MAX_TIMEOUT_MS,
 				inactivityMessage: 'Local POSIX batch move produced no progress.'
 			}, request.progressId);
@@ -4417,14 +4516,11 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			inactivityMessage: localize('turbofile.remoteBatchTimeout', 'Remote batch transfer timed out without activity.'),
 			getActivityTime: () => lastActivityAt
 		};
-		const runObservedCopy = async (run: () => Promise<void>): Promise<void> => {
+		const runObservedTransfer = async (run: (options: IRemoteExecOptions) => Promise<void>, nativeCounters: boolean): Promise<void> => {
 			lastActivityAt = Date.now();
-			if (operation === 'copy') {
-				observedBytes = Math.max(observedBytes, await this.monitorRemoteBatchNativeCopy(request, items, expectedBytes, run, reportActivity));
-			} else {
-				// Metadata moves retain their fast native path; do not add directory scans.
-				await run();
-			}
+			const measured = await this.monitorRemoteBatchNativeCopy(request, items, expectedBytes,
+				onStderr => run({ ...monitoredOptions, onStderr }), reportActivity, nativeCounters);
+			observedBytes = Math.max(observedBytes, measured);
 		};
 		this.fireTransferProgress(request, 0, expectedBytes, 'transfer', operation === 'move' ? 'Moving on remote host.' : 'Copying on remote host.', true, {
 			strategy: 'remote-copy',
@@ -4439,37 +4535,37 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				await this.execRemoteWithInput(client, control?.wrap(command) ?? command, input, {
 					...options,
 					progressId: control ? undefined : request.progressId,
-					onStderr: chunk => control?.accept(chunk),
+					onStderr: chunk => { control?.accept(chunk); options.onStderr?.(chunk); },
 					onExit: () => control?.complete(),
 					beforeAbort,
-					filterStderr: output => control?.filterStderr(output) ?? output
+					filterStderr: output => (control?.filterStderr(output) ?? output).replace(/^TURBOFILE_COPY_BYTES=\d+\r?\n/gm, '')
 				});
 			};
 			return request.progressId ? this.withOwnedRemoteProcess(client, request.progressId, run) : run();
 		}, request.progressId);
-		const nativeOperation = async (): Promise<void> => {
-			if (looksLikeWindowsPath(request.targetDirectory.path) || sources.some(looksLikeWindowsPath)) {
+		const windows = looksLikeWindowsPath(request.targetDirectory.path) || sources.some(looksLikeWindowsPath);
+		const nativeOperation = async (options: IRemoteExecOptions): Promise<void> => {
+			if (windows) {
 				const input = Buffer.from(JSON.stringify(items.map(item => ({
 					sourcePath: item.sourcePath,
 					targetPath: this.joinBatchTargetPath(request.targetDirectory, item.targetName),
 					sourceType: item.sourceType ?? 'unknown'
 				}))), 'utf8');
-				await this.withDirectorySshClient(request.source, client => this.execRemoteWithInput(client, buildWindowsMappedBatchFromInputCommand(operation), input,
-					operation === 'copy' ? monitoredOptions : { progressId: request.progressId }), request.progressId);
+				await this.withDirectorySshClient(request.source, client => this.execRemoteWithInput(client, buildWindowsMappedBatchFromInputCommand(operation), input, options), request.progressId);
 			} else {
 				const plan = createPosixNativeBatchTransferPlan(items, request.targetDirectory.path, operation);
 				// The native plan already emits heartbeat output during long copies and moves.
-				await runPosixPlan(plan.command, plan.input, monitoredOptions);
+				await runPosixPlan(plan.command, plan.input, options);
 			}
 		};
 		await this.runRemoteMutationWithSftpFallback(
 			request.source,
 			operation === 'move' ? 'batch-move' : 'batch-copy',
 			request.progressId,
-			() => runObservedCopy(nativeOperation),
-			looksLikeWindowsPath(request.targetDirectory.path) || sources.some(looksLikeWindowsPath) ? undefined : async () => {
+			() => runObservedTransfer(nativeOperation, !windows),
+			windows ? undefined : async () => {
 				const plan = createPosixPortableBatchTransferPlan(items, request.targetDirectory.path, operation);
-				await runObservedCopy(() => runPosixPlan(plan.command, plan.input, operation === 'copy' ? monitoredOptions : { progressId: request.progressId }));
+				await runObservedTransfer(options => runPosixPlan(plan.command, plan.input, options), false);
 			},
 			() => this.withDirectorySftp(request.source, async sftp => {
 				await this.ensureRemoteDirectory(sftp, request.targetDirectory.path);
@@ -4500,34 +4596,44 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		return this.createBatchTransferResult(true, 'remote-copy', resultBytes, 'Batch remote native transfer completed.', items.length, 0, [], startedAt, request.progressId);
 	}
 
-	/**
-	 * Native remote copy commands do not emit byte progress. Sample the target files while the
-	 * command is running so the client receives real byte deltas without changing the copy path.
-	 */
-	private async monitorRemoteBatchNativeCopy(request: ITurboFileBatchTransferRequest, items: readonly ITurboFileBatchTransferItem[], expectedBytes: number, operation: () => Promise<void>, onActivity?: () => void): Promise<number> {
+	/** Prefer counters on the command channel. Only probe target sizes when the host is silent. */
+	private async monitorRemoteBatchNativeCopy(request: ITurboFileBatchTransferRequest, items: readonly ITurboFileBatchTransferItem[], expectedBytes: number, operation: (onStderr: (chunk: string) => void) => Promise<void>, onActivity: () => void, nativeCounters: boolean): Promise<number> {
 		let lastTransferred = 0;
-		const stop = this.beginTransferGrowthTiming(request.progressId, async () => {
-			// Do not open one SSH channel per selected item. Slow probes are serialized and
-			// cannot overlap the next sampling interval or delay completion of the copy.
-			const sizes = await mapLimit(items, 1, item => this.getRemotePathContentSizeByCommand({
-				...request.targetDirectory,
-				path: this.joinBatchTargetPath(request.targetDirectory, item.targetName)
-			}, request.progressId).catch(() => 0));
-			return sizes.reduce((sum, size) => sum + Math.max(0, size), 0);
-		}, 0, expectedBytes, transferred => {
-			if (transferred > lastTransferred) {
-				lastTransferred = transferred;
-				this.fireTransferProgress(request, transferred, expectedBytes, 'transfer', 'Copying on remote host.', false, {
-					strategy: 'remote-copy',
-					completedItems: 0,
-					totalItems: items.length,
-					currentName: items[0]?.displayName ?? items[0]?.targetName
-				});
+		let lastCounterAt = nativeCounters ? Date.now() : 0;
+		let stopped = false;
+		const report = (bytes: number): void => {
+			const transferred = expectedBytes > 0 ? Math.min(expectedBytes, bytes) : bytes;
+			if (stopped || transferred <= lastTransferred) {
+				return;
 			}
-		}, 1000, TRANSFER_PROGRESS_EVENT_INTERVAL_MS, 1000, onActivity);
+			lastTransferred = transferred;
+			onActivity();
+			this.fireTransferProgress(request, transferred, expectedBytes, 'transfer', request.operation === 'move' ? 'Moving on remote host.' : 'Copying on remote host.', false, {
+				strategy: 'remote-copy',
+				completedItems: 0,
+				totalItems: items.length,
+				currentName: items[0]?.displayName ?? items[0]?.targetName
+			});
+		};
+		const handleNativeProgress = createRemoteCopyProgressReader(bytes => {
+			lastCounterAt = Date.now();
+			report(bytes);
+		});
+		let probe: { command: string; input: Uint8Array } | undefined;
+		const stop = this.beginTransferGrowthTiming(request.progressId, async () => {
+			if (nativeCounters && Date.now() - lastCounterAt < 3 * TRANSFER_PROGRESS_EVENT_INTERVAL_MS) {
+				return lastTransferred;
+			}
+			// One stdin manifest per batch, including BusyBox and Windows SSH hosts.
+			probe ??= buildBatchTargetSizeProbe(items.map(item => this.joinBatchTargetPath(request.targetDirectory, item.targetName)));
+			const { command, input } = probe;
+			const output = await this.withDirectorySshClient(request.source, client => this.execRemoteWithInput(client, command, input, { progressId: request.progressId }), request.progressId);
+			return parseSizeCommandOutput(output.toString());
+		}, 0, expectedBytes, report, 1000, TRANSFER_PROGRESS_EVENT_INTERVAL_MS, 1000, onActivity, true);
 		try {
-			await operation();
+			await operation(handleNativeProgress);
 		} finally {
+			stopped = true;
 			stop();
 		}
 		return lastTransferred;
@@ -4780,6 +4886,15 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 
 		const client = await this.connect(sourceConfigResult.config);
 		const forwardedSockets = new Set<Socket>();
+		let received = 0;
+		let closedBytes = 0;
+		const wireSample = () => {
+			let sent = closedBytes;
+			for (const socket of forwardedSockets) {
+				sent += socket.bytesWritten;
+			}
+			return { received, sent };
+		};
 		let forwardedPort: number | undefined;
 		let credential: IRemoteScpCredential | undefined;
 		const unregisterCancel = this.registerTransferCancelHandler(request.progressId, async () => {
@@ -4796,12 +4911,16 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			const channel = accept() as NodeJS.ReadWriteStream & { destroy(error?: Error): void };
 			const socket = connectTcp(request.targetDirectory.connection!.port || 22, request.targetDirectory.connection!.host);
 			forwardedSockets.add(socket);
-			socket.on('close', () => forwardedSockets.delete(socket));
+			socket.on('close', () => {
+				closedBytes += socket.bytesWritten;
+				forwardedSockets.delete(socket);
+			});
 			socket.on('error', () => channel.destroy());
 			channel.on('error', () => socket.destroy());
 			channel.on('close', () => socket.destroy());
 			socket.pipe(channel);
 			channel.pipe(socket);
+			channel.on('data', (chunk: Buffer) => received += chunk.length);
 		});
 
 		try {
@@ -4833,6 +4952,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			for (const group of sourceGroups) {
 				const rsyncCommand = `${sshpassPrefix}rsync ${rsyncOptions} ${listOptions} ${buildRsyncPathWithMkdirShellOption(request.targetDirectory.path)} -e ${quotePosixShellArg(sshTransport)} ${quotePosixShellArg(ensureTrailingRemoteSlash(group.sourceBase))} ${quotePosixShellArg(targetSpec)}`;
 				const progress = this.createRsyncProgressReporter(request, 0, 'relay-upload', 'Batch rsync relay transfer in progress.', {
+					get relayWire() { return wireSample(); },
 					strategy: 'rsync-relay',
 					completedItems: 0,
 					totalItems: items.length
@@ -5026,13 +5146,13 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			? plan
 			: { ...plan, parentPath: localTarRoot.path };
 		try {
-			if (await this.isWarmLocalTarCandidate(tarPlan.parentPath, progressId, tarPlan.unknownNames, tarPlan.directoryNames, tarPlan.fileNames)) {
+			if (await this.isWarmLocalTarCandidate(tarPlan.parentPath, progressId, { batch: tarPlan })) {
 				const warmRemoteCommand = buildTarExtractToDirectoryCommand(targetDirectory.path, tarPlan.targetNames);
 				if (isTurboFileBatchCommandSafe(warmRemoteCommand)) {
 					const tempRoot = join(tmpdir(), `turbofile-warm-batch-tar-${randomUUID()}`);
 					await fsp.mkdir(tempRoot, { recursive: true });
 					try {
-						const listPath = await this.writeLocalTarListFile(tempRoot, tarPlan.names);
+						const listPath = await this.writeLocalTarListFile(tempRoot, tarPlan.names, progressId);
 						if (await this.runWarmLocalTarUpload(['-cf', '-', '-C', tarPlan.parentPath, '--null', '-T', listPath], targetDirectory, warmRemoteCommand, progressId, startAttempt())) {
 							return;
 						}
@@ -5090,7 +5210,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const tempRoot = join(tmpdir(), `turbofile-batch-tar-${randomUUID()}`);
 		await fsp.mkdir(tempRoot, { recursive: true });
 		try {
-			const listPath = await this.writeLocalTarListFile(tempRoot, plan.names);
+			const listPath = await this.writeLocalTarListFile(tempRoot, plan.names, progressId);
 			await this.runNativeLocalTarUpload(['-cf', '-', '-C', plan.parentPath, '--null', '-T', listPath], connection, remoteCommand, progressId, onArchiveDelta);
 		} finally {
 			await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -5233,9 +5353,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				);
 				targetCommand = buildTarExtractStreamToDirectoryCommand(request.targetDirectory.path);
 			}
-			const onArchiveDelta = (delta: number): void => {
+			const onArchiveDelta = (delta: number, relayDownloadedBytes: number): void => {
 				transferredBytes += Math.max(0, delta);
-				this.fireTransferProgress(request, expectedBytes > 0 ? Math.min(transferredBytes, expectedBytes) : transferredBytes, expectedBytes, 'relay-upload', 'Batch tar relay in progress.', false, { strategy: 'tar-relay', route: 'relay', completedItems: 0, totalItems: items.length });
+				this.fireTransferProgress(request, expectedBytes > 0 ? Math.min(transferredBytes, expectedBytes) : transferredBytes, expectedBytes, 'relay-upload', 'Batch tar relay in progress.', false, { strategy: 'tar-relay', relayDownloadedBytes, route: 'relay', completedItems: 0, totalItems: items.length });
 			};
 			const [sourceResult, targetResult] = await Promise.allSettled([
 				this.openRemoteCommandStream(sourceClient, sourcePlan.command, 'batch tar relay create', false, request.progressId).then(result => {
@@ -5277,6 +5397,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const transferredByItem = new Array<number>(items.length).fill(0);
 		const totalByItem = items.map(item => Math.max(0, item.expectedBytes ?? 0));
 		let aggregateTransferredBytes = 0;
+		let aggregateDownloadedBytes = 0;
+		const relay = request.strategyHint === 'relay';
 		let aggregateTotalBytes = totalByItem.reduce((sum, value) => sum + value, 0);
 		const successfulItems: ITurboFileBatchTransferItem[] = [];
 		const failures: ITurboFileBatchTransferFailure[] = [];
@@ -5290,7 +5412,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				throw new TurboFileRemoteCancellationError();
 			}
 		});
-		const workerLimit = Math.max(1, Math.min(items.length, request.schedulerConcurrency ?? 1));
+		const workerLimit = localTransferWorkerLimit(Math.min(items.length, request.schedulerConcurrency ?? 1), availableParallelism(), freemem(), true);
 		const preserveDirectErrors = request.strategyHint === 'direct' && request.source.kind === 'ssh' && request.targetDirectory.kind === 'ssh';
 		const fallbackStrategy = request.strategyHint === 'relay'
 			? transferAttemptToDirectionalStrategy(request.source, request.targetDirectory, this.getInitialBatchTransferAttempt(request, items))
@@ -5311,15 +5433,22 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 						}
 						const childSource = disableRsync ? { ...request.source, path: item.sourcePath, supportsRsync: false } : { ...request.source, path: item.sourcePath };
 						const childTarget = disableRsync ? { ...request.targetDirectory, path: this.joinBatchTargetPath(request.targetDirectory, item.targetName), supportsRsync: false } : { ...request.targetDirectory, path: this.joinBatchTargetPath(request.targetDirectory, item.targetName) };
+						let downloaded = 0;
 						const disposable = this.onDynamicTransferProgress(childProgressId)(event => {
-							const nextTransferredBytes = Math.max(0, event.transferredBytes);
+							const downloading = relay && event.phase === 'relay-download';
+							const nextTransferredBytes = downloading ? 0 : Math.max(0, event.transferredBytes);
+							if (relay) {
+								const received = event.relayDownloadedBytes ?? (downloading ? event.transferredBytes : Math.max(downloaded, nextTransferredBytes));
+								aggregateDownloadedBytes += received - downloaded;
+								downloaded = received;
+							}
 							aggregateTransferredBytes += nextTransferredBytes - transferredByItem[index];
 							transferredByItem[index] = nextTransferredBytes;
 							const nextTotalBytes = Math.max(totalByItem[index], event.totalBytes);
 							aggregateTotalBytes += nextTotalBytes - totalByItem[index];
 							totalByItem[index] = nextTotalBytes;
 							// A child completion must not mark its still-running parent batch completed.
-							this.fireBatchAggregateProgress(request, aggregateTransferredBytes, Math.max(expectedBytes, aggregateTotalBytes), event.phase === 'complete' ? 'transfer' : event.phase, event.detail ?? 'Batch transfer in progress.', completedItems, items.length, item.displayName ?? item.targetName, false, event.strategy);
+							this.fireBatchAggregateProgress(request, aggregateTransferredBytes, Math.max(expectedBytes, aggregateTotalBytes), relay ? 'relay-upload' : event.phase === 'complete' ? 'transfer' : event.phase, event.detail ?? 'Batch transfer in progress.', completedItems, items.length, item.displayName ?? item.targetName, false, event.strategy, relay ? aggregateDownloadedBytes : undefined);
 						});
 						try {
 							const result = await this.transferFileCore({
@@ -5330,13 +5459,16 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 							progressId: childProgressId,
 							strategyHint: disableRsync && request.source.kind === 'ssh' && request.targetDirectory.kind === 'ssh' ? 'direct' : request.strategyHint,
 							attemptProtocol: request.attemptProtocol
-						}, preserveDirectErrors, preparedDirectRoute);
+						}, preserveDirectErrors, preparedDirectRoute, request.progressId ?? '');
 							controller.recordResult(result);
 							if (result.ok) {
 								if (!['sftp-upload', 'sftp-download', 'sftp-relay'].includes(result.strategy)) {
 									sourceReceipts.delete(item.sourcePath);
 								}
 								successfulStrategies.add(result.strategy);
+								if (relay) {
+									aggregateDownloadedBytes += result.bytes - downloaded;
+								}
 								successfulItems.push(item);
 								completedBytes += result.bytes;
 								const nextTransferredBytes = Math.max(transferredByItem[index], result.bytes);
@@ -5359,7 +5491,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 							childProgressIds.delete(childProgressId);
 							this.sftpMoveReceipts.delete(childProgressId);
 							disposable.dispose();
-							this.fireBatchAggregateProgress(request, aggregateTransferredBytes, Math.max(expectedBytes, aggregateTotalBytes), 'transfer', 'Batch transfer in progress.', completedItems, items.length, item.displayName ?? item.targetName, false);
+							this.fireBatchAggregateProgress(request, aggregateTransferredBytes, Math.max(expectedBytes, aggregateTotalBytes), relay ? 'relay-upload' : 'transfer', 'Batch transfer in progress.', completedItems, items.length, item.displayName ?? item.targetName, false, undefined, relay ? aggregateDownloadedBytes : undefined);
 						}
 					});
 				}
@@ -5395,8 +5527,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	private fireBatchAggregateProgress(request: ITurboFileBatchTransferRequest, transferredBytes: number, totalBytes: number, phase: ITurboFileTransferProgressEvent['phase'], detail: string, completedItems: number, totalItems: number, currentName?: string, force = false, strategy?: ITurboFileTransferResult['strategy']): void {
+	private fireBatchAggregateProgress(request: ITurboFileBatchTransferRequest, transferredBytes: number, totalBytes: number, phase: ITurboFileTransferProgressEvent['phase'], detail: string, completedItems: number, totalItems: number, currentName?: string, force = false, strategy?: ITurboFileTransferResult['strategy'], relayDownloadedBytes?: number): void {
 		this.fireTransferProgress(request, transferredBytes, totalBytes, phase, detail, force, {
+			relayDownloadedBytes,
 			strategy,
 			completedItems,
 			totalItems,
@@ -7061,12 +7194,48 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	async calculatePathSize(endpoint: ITurboFileTransferEndpoint, options: ITurboFileCancelableOperationOptions = {}): Promise<ITurboFilePathSizeResult> {
+	private async measureTransferDirectory(endpoint: ITurboFileTransferEndpoint, progressId: string | undefined, signal: AbortSignal): Promise<{ size: number; tarBytes: number }> {
+		this.throwIfTransferCanceled(progressId);
+		if (endpoint.kind === 'local') {
+			return measureTurboFileProgressSize(app?.getAppPath(), endpoint.path, signal);
+		}
+		if (!looksLikeWindowsPath(endpoint.path)) {
+			// Stream metadata into awk on the source. A missing end marker rejects partial find output.
+			try {
+				const command = `export LC_ALL=C; low=''; if command -v nice >/dev/null 2>&1; then low='nice -n 10'; fi; ($low find ${quotePosixShellArg(endpoint.path)} -printf '%y %s\\n' && echo END) | awk '$1=="END" {done=1; next} {t+=512} $1=="f" {s+=$2; t+=int(($2+511)/512)*512} END {if (!done) exit 1; printf "%.0f %.0f\\n",s+0,t}'`;
+				const output = await this.withDirectorySshClient(endpoint, client => this.execRemoteBytes(client, command, { progressId }), progressId);
+				const [size, tarBytes] = output.toString().trim().split(/\s+/).map(Number);
+				if (Number.isSafeInteger(size) && size >= 0 && Number.isSafeInteger(tarBytes) && tarBytes >= size + 512) {
+					return { size, tarBytes };
+				}
+			} catch {
+				this.throwIfTransferCanceled(progressId);
+			}
+		}
+		let tarBytes = 0;
+		const size = await this.withDirectorySftp(endpoint, sftp => this.getRemotePathSize(sftp, endpoint.path, progressId, bytes => tarBytes += 512 + Math.ceil(bytes / 512) * 512), progressId);
+		return { size, tarBytes };
+	}
+
+	async calculatePathSize(endpoint: ITurboFileTransferEndpoint, options: ITurboFileCancelableOperationOptions & { forTransfer?: boolean; transferProgressId?: string } = {}): Promise<ITurboFilePathSizeResult> {
 		const progressId = options.progressId;
 		if (progressId) {
 			this.transferCancellationRequests.delete(progressId);
 		}
 		try {
+			if (options.forTransfer) {
+				const controller = new AbortController();
+				const unregister = this.registerTransferCancelHandler(progressId, () => controller.abort());
+				try {
+					const device = endpoint.kind === 'local' ? 'local' : 'ssh:' + endpoint.connection?.host.toLowerCase();
+					const totals = await this.progressScans.measure(options.transferProgressId, endpoint.path, device, controller.signal,
+						() => this.measureTransferDirectory(endpoint, progressId, controller.signal));
+					this.throwIfTransferCanceled(progressId);
+					return { ok: true, message: 'Transfer size calculated.', ...totals };
+				} finally {
+					unregister();
+				}
+			}
 			const size = await (endpoint.kind === 'local'
 				? this.getCancelableLocalPathSize(endpoint.path, progressId)
 				: this.getRemotePathSizeByCommand(endpoint, progressId));
@@ -7843,20 +8012,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private async getCancelableLocalDirectorySize(path: string, progressId?: string): Promise<number> {
-		this.throwIfTransferCanceled(progressId);
-		const entries = await fsp.readdir(path, { withFileTypes: true });
-		const sizes = await mapLimit(entries, LOCAL_DIRECTORY_STAT_CONCURRENCY, async entry => {
-			this.throwIfTransferCanceled(progressId);
-			if (!entry.isDirectory() && !entry.isFile()) {
-				return 0;
-			}
-			const childPath = join(path, entry.name);
-			if (entry.isDirectory()) {
-				return this.getCancelableLocalDirectorySize(childPath, progressId);
-			}
-			return (await fsp.stat(childPath)).size;
-		});
-		return sizes.reduce((total, size) => total + size, 0);
+		return measureTurboFileDirectory(path, () => this.throwIfTransferCanceled(progressId));
 	}
 
 	private async compressPathCore(endpoint: ITurboFileTransferEndpoint, targetPath?: string, progressId?: string): Promise<ITurboFileFileOperationResult> {
@@ -8054,7 +8210,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		this.fireTransferProgress(request, 0, bytes, 'prepare', 'Preparing remote copy.', true, { strategy: 'remote-copy' });
 
 		const isWindowsCopy = looksLikeWindowsPath(request.source.path) || looksLikeWindowsPath(request.target.path);
-		const reportsNativeProgress = sourceType === 'directory' && !isWindowsCopy;
+		const reportsNativeProgress = !isWindowsCopy;
 		const command = isWindowsCopy
 			? buildWindowsCopyCommand(request.source.path, request.target.path)
 			: buildPosixCopyCommand(request.source.path, request.target.path, reportsNativeProgress);
@@ -8075,7 +8231,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		this.throwIfTransferCanceled(request.progressId);
 		// The last sampled /proc counter can precede completion (and reflinks may not write
 		// content at all). It is not the final file size. Resolve an unknown directory total
-		// only after the copy finishes; never recursively scan during the data hot path.
+		// after the copy finishes, even when no progress counters were available.
 		const resultBytes = bytes > 0 ? bytes : sourceType === 'directory'
 			? await this.getRemotePathContentSizeByCommand(request.target, request.progressId)
 			: observedBytes;
@@ -9392,6 +9548,15 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 
 		const client = await this.connect(sourceConfigResult.config);
 		const forwardedSockets = new Set<Socket>();
+		let received = 0;
+		let closedBytes = 0;
+		const wireSample = () => {
+			let sent = closedBytes;
+			for (const socket of forwardedSockets) {
+				sent += socket.bytesWritten;
+			}
+			return { received, sent };
+		};
 		let forwardedPort: number | undefined;
 		let credential: IRemoteScpCredential | undefined;
 		const unregisterCancel = this.registerTransferCancelHandler(request.progressId, async () => {
@@ -9408,12 +9573,16 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			const channel = accept() as NodeJS.ReadWriteStream & { destroy(error?: Error): void };
 			const socket = connectTcp(request.target.connection!.port || 22, request.target.connection!.host);
 			forwardedSockets.add(socket);
-			socket.on('close', () => forwardedSockets.delete(socket));
+			socket.on('close', () => {
+				closedBytes += socket.bytesWritten;
+				forwardedSockets.delete(socket);
+			});
 			socket.on('error', () => channel.destroy());
 			channel.on('error', () => socket.destroy());
 			channel.on('close', () => socket.destroy());
 			socket.pipe(channel);
 			channel.pipe(socket);
+			channel.on('data', (chunk: Buffer) => received += chunk.length);
 		};
 		client.on('tcp connection', onForwardedConnection);
 
@@ -9446,7 +9615,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			const rsyncSourcePath = sourceIsDirectory ? ensureTrailingRemoteSlash(request.source.path) : request.source.path;
 			const rsyncTargetPath = sourceIsDirectory ? ensureTrailingRemoteSlash(request.target.path) : request.target.path;
 			const rsyncCommand = `${sshpassPrefix}rsync ${rsyncOptions} ${buildRsyncPathWithMkdirShellOption(remoteTargetPath)} -e ${quotePosixShellArg(sshTransport)} ${quotePosixShellArg(rsyncSourcePath)} ${quotePosixShellArg(`${targetUserHost}:${rsyncTargetPath}`)}`;
-			const progress = this.createRsyncProgressReporter(request, 0, 'relay-upload', 'Rsync relay transfer in progress.', { strategy: 'rsync-relay' });
+			const progress = this.createRsyncProgressReporter(request, 0, 'relay-upload', 'Rsync relay transfer in progress.', { strategy: 'rsync-relay', get relayWire() { return wireSample(); } });
 
 			await this.execRemote(client, wrapRemoteCredentialCommand(rsyncCommand, credential.cleanupCommand, credential.activePath), {
 				onStdout: progress.handleOutput,
@@ -9534,9 +9703,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		try {
 			this.throwIfTransferCanceled(request.progressId);
 			this.fireTransferProgress(request, 0, bytes, 'prepare', 'Preparing tar relay.', true, { strategy: 'tar-relay', route: 'relay' });
-			const onArchiveDelta = (delta: number): void => {
+			const onArchiveDelta = (delta: number, relayDownloadedBytes: number): void => {
 				transferredBytes += Math.max(0, delta);
-				this.fireTransferProgress(request, bytes > 0 ? Math.min(transferredBytes, bytes) : transferredBytes, bytes, 'relay-upload', 'Tar relay transfer in progress.', false, { strategy: 'tar-relay', route: 'relay' });
+				this.fireTransferProgress(request, transferredBytes, bytes, 'relay-upload', 'Tar relay transfer in progress.', false, { strategy: 'tar-relay', relayDownloadedBytes, route: 'relay' });
 			};
 			const [sourceResult, targetResult] = await Promise.allSettled([
 				this.openRemoteCommandStream(sourceClient, buildTarCreateFromDirectoryCommand(request.source.path), 'tar relay create', false, request.progressId).then(result => {
@@ -9616,13 +9785,26 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				this.rememberRemoteDirectory(request.target.connection, targetParentPath);
 			}
 			let streamedBytes = 0;
+			let relayDownloadedBytes = 0;
+			let nextReadReport = 0;
+			const reportRelay = (): void => {
+				this.fireTransferProgress(request, Math.min(streamedBytes, totalBytes), totalBytes, 'relay-upload', 'Parallel SFTP relay in progress.', false, { strategy: 'sftp-relay', relayDownloadedBytes });
+			};
 			await this.relayRemoteFileInParallel(sourceSftp, targetSftp, request.source.path, request.target.path, bytes, delta => {
 				streamedBytes += delta;
-				this.fireTransferProgress(request, Math.min(streamedBytes, totalBytes), totalBytes, 'relay-upload', 'Parallel SFTP relay in progress.', false, { strategy: 'sftp-relay' });
+				reportRelay();
 			}, request.progressId, targetParentIsKnown ? async () => {
 				await this.ensureRemoteDirectory(targetSftp, targetParentPath);
 				this.rememberRemoteDirectory(request.target.connection!, targetParentPath);
-			} : undefined);
+			} : undefined, delta => {
+				relayDownloadedBytes += delta;
+				// A slow target may not acknowledge a write for several sampling intervals.
+				const now = Date.now();
+				if (now >= nextReadReport || relayDownloadedBytes === totalBytes) {
+					nextReadReport = now + TRANSFER_PROGRESS_EVENT_INTERVAL_MS;
+					reportRelay();
+				}
+			});
 			this.throwIfTransferCanceled(request.progressId);
 			// Every byte is counted only after the target WRITE request is acknowledged, and both handles
 			// must close successfully before relayRemoteFileInParallel resolves. This is equivalent to the
@@ -9671,10 +9853,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 
 		const relayRoot = join(tmpdir(), `turbofile-scp-relay-${randomUUID()}`);
 		const relayPath = join(relayRoot, getTransferName(request.source.path) || 'payload');
-		const relayTotalBytes = bytes * 2;
 		try {
 			await fsp.mkdir(relayRoot, { recursive: true });
-			this.fireTransferProgress(request, 0, relayTotalBytes, 'prepare', 'Preparing SCP relay.', true, { strategy: 'scp-relay' });
+			this.fireTransferProgress(request, 0, bytes, 'relay-download', 'Preparing SCP relay.', true, { strategy: 'scp-relay' });
 			let downloadedBytes = 0;
 			await this.runLocalScpDownload({
 				...request,
@@ -9682,11 +9863,12 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				expectedBytes: bytes
 			}, bytes, transferredBytes => {
 				downloadedBytes = Math.max(downloadedBytes, transferredBytes);
-				const progressBytes = relayTotalBytes > 0 ? Math.min(downloadedBytes, relayTotalBytes) : downloadedBytes;
-				this.fireTransferProgress(request, progressBytes, relayTotalBytes, 'relay-download', 'Downloading to relay cache over SCP.', false, { strategy: 'scp-relay' });
+				this.fireTransferProgress(request, downloadedBytes, bytes, 'relay-download', 'Downloading to relay cache over SCP.', false, { strategy: 'scp-relay' });
 			});
 			this.throwIfTransferCanceled(request.progressId);
-			this.fireTransferProgress(request, bytes > 0 ? bytes : downloadedBytes, relayTotalBytes, 'relay-download', 'SCP relay download completed.', true, { strategy: 'scp-relay' });
+			const cachedBytes = bytes || downloadedBytes;
+			this.fireTransferProgress(request, cachedBytes, cachedBytes, 'relay-download', 'SCP relay download completed.', true, { strategy: 'scp-relay' });
+			this.fireTransferProgress(request, 0, cachedBytes, 'relay-upload', 'Starting SCP relay upload.', true, { strategy: 'scp-relay' });
 
 			let uploadedBytes = 0;
 			await this.runLocalScpUpload({
@@ -9695,8 +9877,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				expectedBytes: bytes
 			}, bytes, transferredBytes => {
 				uploadedBytes = Math.max(uploadedBytes, transferredBytes);
-				const progressBytes = relayTotalBytes > 0 ? Math.min(bytes + uploadedBytes, relayTotalBytes) : downloadedBytes + uploadedBytes;
-				this.fireTransferProgress(request, progressBytes, relayTotalBytes, 'relay-upload', 'Uploading from relay cache over SCP.', false, { strategy: 'scp-relay' });
+				this.fireTransferProgress(request, uploadedBytes, cachedBytes, 'relay-upload', 'Uploading from relay cache over SCP.', false, { strategy: 'scp-relay' });
 			});
 			this.throwIfTransferCanceled(request.progressId);
 			if (!sourceIsDirectory) {
@@ -9706,7 +9887,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				}
 			}
 			const resultBytes = bytes > 0 ? bytes : Math.max(downloadedBytes, uploadedBytes);
-			this.fireTransferProgress(request, relayTotalBytes > 0 ? relayTotalBytes : downloadedBytes + uploadedBytes, relayTotalBytes, 'relay-upload', 'SCP relay completed.', true, { strategy: 'scp-relay' });
+			this.fireTransferProgress(request, resultBytes, resultBytes, 'relay-upload', 'SCP relay completed.', true, { strategy: 'scp-relay' });
 			return this.createTransferResult(true, 'scp-relay', resultBytes, 'SCP relay completed.', startedAt, request.progressId);
 		} finally {
 			await fsp.rm(relayRoot, { recursive: true, force: true }).catch(() => undefined);
@@ -9734,12 +9915,11 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			let downloadedBytes = 0;
 			await this.withSftp(request.source, async sftp => {
 				this.throwIfTransferCanceled(request.progressId);
-				const relayTotalBytes = bytes * 2;
-				this.fireTransferProgress(request, 0, relayTotalBytes, 'prepare', 'Preparing SFTP relay.', true, { strategy: 'sftp-relay' });
+				this.fireTransferProgress(request, 0, bytes, 'relay-download', 'Preparing SFTP relay.', true, { strategy: 'sftp-relay' });
 				const onDownloadDelta = (delta: number): void => {
 					this.throwIfTransferCanceled(request.progressId);
 					downloadedBytes += delta;
-					this.fireTransferProgress(request, downloadedBytes, relayTotalBytes, 'relay-download', 'Downloading to relay cache.', false, { strategy: 'sftp-relay' });
+					this.fireTransferProgress(request, downloadedBytes, bytes, 'relay-download', 'Downloading to relay cache.', false, { strategy: 'sftp-relay' });
 				};
 				if (sourceType === 'directory') {
 					await this.downloadDirectory(sftp, request.source.path, relayPath, onDownloadDelta, request.progressId);
@@ -9751,12 +9931,13 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			await this.withSftp(request.target, async sftp => {
 				this.throwIfTransferCanceled(request.progressId);
 				const relayStat = await fsp.stat(relayPath);
-				const relayTotalBytes = bytes * 2;
+				const cachedBytes = bytes || downloadedBytes;
+				this.fireTransferProgress(request, cachedBytes, cachedBytes, 'relay-download', 'SFTP relay download completed.', true, { strategy: 'sftp-relay' });
+				this.fireTransferProgress(request, 0, cachedBytes, 'relay-upload', 'Starting SFTP relay upload.', true, { strategy: 'sftp-relay' });
 				const onUploadDelta = (delta: number): void => {
 					this.throwIfTransferCanceled(request.progressId);
 					uploadedBytes += delta;
-					const progressBytes = relayTotalBytes > 0 ? bytes + uploadedBytes : downloadedBytes + uploadedBytes;
-					this.fireTransferProgress(request, progressBytes, relayTotalBytes, 'relay-upload', 'Uploading from relay cache.', false, { strategy: 'sftp-relay' });
+					this.fireTransferProgress(request, uploadedBytes, cachedBytes, 'relay-upload', 'Uploading from relay cache.', false, { strategy: 'sftp-relay' });
 				};
 				if (relayStat.isDirectory()) {
 					await this.uploadDirectory(sftp, relayPath, request.target.path, onUploadDelta, request.progressId);
@@ -9766,9 +9947,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				}
 			}, request.progressId);
 			this.throwIfTransferCanceled(request.progressId);
-			const relayTotalBytes = bytes * 2;
 			const resultBytes = bytes > 0 ? bytes : Math.max(downloadedBytes, uploadedBytes);
-			this.fireTransferProgress(request, relayTotalBytes > 0 ? relayTotalBytes : downloadedBytes + uploadedBytes, relayTotalBytes, 'complete', 'SFTP relay completed.', true, { strategy: 'sftp-relay' });
+			this.fireTransferProgress(request, resultBytes, resultBytes, 'complete', 'SFTP relay completed.', true, { strategy: 'sftp-relay' });
 			this.clearRemoteDirectoryListingCache(request.target);
 			return this.createTransferResult(true, 'sftp-relay', resultBytes, 'SFTP relay completed.', startedAt, request.progressId);
 		} finally {
@@ -10687,7 +10867,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		bytes: number,
 		onDelta?: (delta: number) => void,
 		progressId?: string,
-		prepareTargetAfterOpenFailure?: () => Promise<void>
+		prepareTargetAfterOpenFailure?: () => Promise<void>,
+		onRead?: (bytes: number) => void
 	): Promise<void> {
 		// Open the source first, then exclusively create a sibling temporary. The final path
 		// remains untouched until every WRITE and both CLOSE requests have succeeded.
@@ -10731,19 +10912,18 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 					throw firstReadResult.reason;
 				}
 
-				const chunks = Math.ceil(bytes / SFTP_RELAY_CHUNK_SIZE);
-				await mapLimit(Array.from({ length: chunks }, (_, index) => index), SFTP_RELAY_CONCURRENCY, async index => {
-					this.throwIfTransferCanceled(progressId);
-					const position = index * SFTP_RELAY_CHUNK_SIZE;
-					const length = Math.min(SFTP_RELAY_CHUNK_SIZE, bytes - position);
-					const buffer = index === 0 ? firstBuffer : Buffer.allocUnsafe(length);
-					if (index > 0) {
-						await this.readRemoteFileChunkExact(sourceSftp, sourceHandle, buffer, length, position, sourcePath);
+				onRead?.(firstLength);
+				await relayTurboFileChunks(bytes, firstBuffer, turboFileSftpWindow(SFTP_RELAY_CONCURRENCY),
+					async (buffer, length, position) => {
 						this.throwIfTransferCanceled(progressId);
-					}
-					await this.writeRemoteFileChunk(targetSftp, targetHandle!, buffer, length, position);
-					onDelta?.(length);
-				});
+						await this.readRemoteFileChunkExact(sourceSftp, sourceHandle, buffer, length, position, sourcePath);
+						onRead?.(length);
+					},
+					async (buffer, length, position) => {
+						this.throwIfTransferCanceled(progressId);
+						await this.writeRemoteFileChunk(targetSftp, targetHandle!, buffer, length, position);
+						onDelta?.(length);
+					});
 			}
 		} catch (error) {
 			operationError = error;
@@ -10985,20 +11165,22 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 
 		await ensureLocalParentDirectory(targetPath);
-		await this.copyLocalFileWithProgress(sourcePath, targetPath, onDelta, progressId);
+		await this.copyLocalFileWithProgress(sourcePath, targetPath, stat.size, onDelta, progressId);
 	}
 
 	private async copyLocalDirectoryNativeWithProgress(sourcePath: string, targetPath: string, onDelta?: (delta: number) => void, progressId?: string): Promise<void> {
-		await ensureLocalDirectory(targetPath);
-		// Capture before starting robocopy: a fast initial write must not become the baseline.
-		let previousBytes = await getLocalPathSize(targetPath).catch(() => 0);
+		const created = targetPath && !isLocalFilesystemRoot(targetPath) && await fsp.mkdir(targetPath, { recursive: true });
+		// A newly created directory is empty. A merge still needs its pre-copy baseline.
+		let previousBytes = created ? 0 : await getLocalPathSize(targetPath).catch(() => 0);
+		const constrained = availableParallelism() <= 4 || freemem() < 4 * 1024 ** 3;
+		let pollDelay = 500;
 		let completed = false;
 		let wakeProgressPoll: (() => void) | undefined;
 		const copy = this.runCancelableLocalCommand('robocopy.exe', [
 			sourcePath,
 			targetPath,
 			'/E',
-			'/MT:32',
+			`/MT:${localTransferWorkerLimit(32)}`,
 			'/R:0',
 			'/W:0',
 			'/NFL',
@@ -11017,14 +11199,16 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				// Completion wakes immediately; observation must not add a half-second tail.
 				// Keep one waiter only, even for multi-hour copies (no accumulating Promise.race handlers).
 				await new Promise<void>(resolve => {
-					const timer = setTimeout(() => { wakeProgressPoll = undefined; resolve(); }, 500);
+					const timer = setTimeout(() => { wakeProgressPoll = undefined; resolve(); }, pollDelay);
 					wakeProgressPoll = () => { clearTimeout(timer); wakeProgressPoll = undefined; resolve(); };
 				});
 				if (completed) {
 					break;
 				}
 				this.throwIfTransferCanceled(progressId);
+				const probeStart = Date.now();
 				const currentBytes = await getLocalPathSize(targetPath).catch(() => previousBytes);
+				pollDelay = turboFileDirectoryPollDelay(Date.now() - probeStart, constrained ? 1500 : 1000, constrained);
 				if (currentBytes > previousBytes) {
 					onDelta?.(currentBytes - previousBytes);
 					previousBytes = currentBytes;
@@ -11090,7 +11274,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const progress = !windowsPath && progressId && onDelta ? new TurboFileMoveProgressParser(onDelta) : undefined;
 		const command = windowsPath
 			? buildWindowsMoveCommand(endpoint.path, targetPath)
-			: `${progress ? `${buildPosixMoveProgressFunction()}; ` : ''}mkdir -p ${quotePosixShellArg(getRemoteParentPath(targetPath))} && ${progress ? 'tf_run_move ' : ''}mv -f ${quotePosixShellArg(endpoint.path)} ${quotePosixShellArg(targetPath)}`;
+			: `${progress ? `${buildPosixMoveProgressFunction(true)}; ` : ''}mkdir -p ${quotePosixShellArg(getRemoteParentPath(targetPath))} && ${progress ? 'tf_run_move ' : ''}mv -f ${quotePosixShellArg(endpoint.path)} ${quotePosixShellArg(targetPath)}`;
 		try {
 			await this.withSshClient(endpoint, client => {
 				const run = (control?: TurboFileRemoteProcessControl, beforeAbort?: () => Promise<void>) => this.execRemote(client, control?.wrap(command) ?? command, {
@@ -11252,38 +11436,28 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	}
 
 	private async execRemoteCopyWithProgress(request: ITurboFileTransferRequest, command: string, bytes: number, sourceType: TurboFileFileType, reportsNativeProgress = false): Promise<number> {
-		let nativeProgressBuffer = '';
 		let acceptingProgress = true;
 		let lastCopiedBytes = 0;
 		let lastActivityAt = Date.now();
-		const handleNativeProgress = (chunk: string): void => {
-			if (!acceptingProgress) {
-				return;
-			}
-			nativeProgressBuffer = `${nativeProgressBuffer}${chunk}`.slice(-4096);
-			// SSH chunks can end halfway through the decimal counter. Consume complete
-			// records only, retaining the trailing fragment for the next stderr event.
-			const recordEnd = nativeProgressBuffer.lastIndexOf('\n');
-			if (recordEnd < 0) {
-				return;
-			}
-			const copiedBytes = parseRemoteCopyProgressBytes(nativeProgressBuffer.slice(0, recordEnd + 1));
-			nativeProgressBuffer = nativeProgressBuffer.slice(recordEnd + 1);
-			if (copiedBytes <= lastCopiedBytes) {
+		let lastCounterAt = lastActivityAt;
+		const handleNativeProgress = createRemoteCopyProgressReader(copiedBytes => {
+			if (!acceptingProgress || copiedBytes <= lastCopiedBytes) {
 				return;
 			}
 			lastCopiedBytes = copiedBytes;
-			lastActivityAt = Date.now();
+			lastActivityAt = lastCounterAt = Date.now();
 			this.fireTransferProgress(request, bytes > 0 ? Math.min(copiedBytes, bytes) : copiedBytes, bytes, 'transfer', 'Remote copy in progress.', false, { strategy: 'remote-copy' });
-		};
+		});
 		const pollInterval = sourceType === 'directory' ? 1000 : TRANSFER_PROGRESS_EVENT_INTERVAL_MS;
-		const stop = reportsNativeProgress ? () => undefined : this.beginTransferGrowthTiming(request.progressId,
-			() => this.getRemotePathContentSizeByCommand(request.target, request.progressId), 0, bytes, copiedBytes => {
+		const stop = this.beginTransferGrowthTiming(request.progressId,
+			async () => reportsNativeProgress && Date.now() - lastCounterAt < 3 * TRANSFER_PROGRESS_EVENT_INTERVAL_MS
+				? lastCopiedBytes
+				: this.getRemotePathContentSizeByCommand(request.target, request.progressId), 0, bytes, copiedBytes => {
 				if (copiedBytes > lastCopiedBytes) {
 					lastCopiedBytes = copiedBytes;
 					this.fireTransferProgress(request, copiedBytes, bytes, 'transfer', 'Remote copy in progress.', false, { strategy: 'remote-copy' });
 				}
-			}, pollInterval, TRANSFER_PROGRESS_EVENT_INTERVAL_MS, pollInterval, () => { lastActivityAt = Date.now(); });
+			}, pollInterval, TRANSFER_PROGRESS_EVENT_INTERVAL_MS, pollInterval, () => { lastActivityAt = Date.now(); }, sourceType === 'directory');
 		try {
 			await this.withDirectorySshClient(request.source, client => {
 				const run = (control?: TurboFileRemoteProcessControl, beforeAbort?: () => Promise<void>) => this.execRemote(client, control?.wrap(command) ?? command, {
@@ -11305,33 +11479,20 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		return lastCopiedBytes;
 	}
 
-	private async copyLocalFileWithProgress(sourcePath: string, targetPath: string, onDelta?: (delta: number) => void, progressId?: string): Promise<void> {
-		const source = createReadStream(sourcePath, { highWaterMark: LOCAL_COPY_FILE_HIGH_WATER_MARK });
-		const target = createWriteStream(targetPath, { highWaterMark: LOCAL_COPY_FILE_HIGH_WATER_MARK });
-		const unregisterCancel = this.registerTransferCancelHandler(progressId, async () => {
-			const error = new TurboFileTransferCanceledError();
-			await Promise.allSettled([
-				destroyNodeStreamAndWait(source, error),
-				destroyNodeStreamAndWait(target, error)
-			]);
-		});
-		source.on('data', chunk => {
-			try {
-				this.throwIfTransferCanceled(progressId);
-			} catch (error) {
-				source.destroy(error instanceof Error ? error : new TurboFileTransferCanceledError());
-				target.destroy(error instanceof Error ? error : new TurboFileTransferCanceledError());
-				return;
+	private async copyLocalFileWithProgress(sourcePath: string, targetPath: string, size: number, onDelta?: (delta: number) => void, progressId?: string): Promise<void> {
+		let canceled = false;
+		const copy = copyTurboFileLocalFile(sourcePath, targetPath, size, () => {
+			if (canceled) {
+				throw new TurboFileTransferCanceledError();
 			}
-			if (typeof chunk === 'string') {
-				onDelta?.(Buffer.byteLength(chunk));
-			} else {
-				onDelta?.(chunk.byteLength);
-			}
+			this.throwIfTransferCanceled(progressId);
+		}, onDelta);
+		const unregisterCancel = this.registerTransferCancelHandler(progressId, () => {
+			canceled = true;
+			return withTurboFileTimeout(copy.catch(() => undefined), 3000, TRANSFER_CANCELED_MESSAGE);
 		});
 		try {
-			this.throwIfTransferCanceled(progressId);
-			await pipeline(source, target);
+			await copy;
 			this.throwIfTransferCanceled(progressId);
 		} finally {
 			unregisterCancel();
@@ -11344,6 +11505,10 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			concurrency: adaptive ? (useLargeOptions ? SFTP_LARGE_TRANSFER_CONCURRENCY : SFTP_TRANSFER_CONCURRENCY) : SFTP_COMPAT_TRANSFER_CONCURRENCY,
 			chunkSize: adaptive ? (useLargeOptions ? SFTP_LARGE_TRANSFER_CHUNK_SIZE : SFTP_TRANSFER_CHUNK_SIZE) : SFTP_COMPAT_TRANSFER_CHUNK_SIZE
 		};
+		// ssh2 already shrinks its buffer to the file size for small files.
+		if (!bytes || bytes > options.chunkSize * 2) {
+			options.concurrency = turboFileSftpWindow(options.concurrency);
+		}
 		if (!onDelta) {
 			return options;
 		}
@@ -11637,14 +11802,16 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		};
 	}
 
-	private beginTransferGrowthTiming(progressId: string | undefined, probeSize: () => Promise<number>, baselineSize = 0, expectedBytes = 0, onProgress?: (transferredBytes: number) => void, pollIntervalMs = TRANSFER_PROGRESS_EVENT_INTERVAL_MS, initialDelayMs = 0, initialPollIntervalMs = TRANSFER_INITIAL_GROWTH_POLL_INTERVAL_MS, onActivity?: () => void): () => void {
+	private beginTransferGrowthTiming(progressId: string | undefined, probeSize: () => Promise<number>, baselineSize = 0, expectedBytes = 0, onProgress?: (transferredBytes: number) => void, pollIntervalMs = TRANSFER_PROGRESS_EVENT_INTERVAL_MS, initialDelayMs = 0, initialPollIntervalMs = TRANSFER_INITIAL_GROWTH_POLL_INTERVAL_MS, onActivity?: () => void, recursive = false): () => void {
 		// Internal stall detection needs byte activity even without a UI progress subscription.
 		if (!progressId && !onProgress && !onActivity) {
 			return () => undefined;
 		}
 
 		let stopped = false;
+		const constrained = recursive && (availableParallelism() <= 4 || freemem() < 4 * 1024 ** 3);
 		let hasPositiveProgress = false;
+		let failedProbes = 0;
 		let previousSize: number | undefined;
 		if (progressId) {
 			this.transferGrowthMonitoredProgressIds.add(progressId);
@@ -11657,8 +11824,10 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				return;
 			}
 			while (!stopped) {
+				const probeStart = recursive ? Date.now() : 0;
 				try {
 					const size = await probeSize();
+					failedProbes = 0;
 					if (stopped) {
 						return;
 					}
@@ -11678,14 +11847,19 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 						}
 					}
 				} catch {
-					// Growth timing is best-effort; normal progress remains the fallback.
+					// Back off repeated failures instead of opening SSH sessions in a tight loop.
+					failedProbes++;
 				}
 				// The first target-growth sample is user-visible startup feedback. Poll briefly at a
 				// low-latency cadence until bytes appear, then return to the established coarse interval
 				// so progress observation cannot compete with the transfer data path.
-				await delay(onProgress || onActivity
+				if (stopped) { return; }
+				const interval = onProgress || onActivity
 					? hasPositiveProgress ? pollIntervalMs : Math.min(pollIntervalMs, initialPollIntervalMs)
-					: 100);
+					: 100;
+				const backoff = failedProbes > 2 ? Math.min(2000, 250 * 2 ** Math.min(3, failedProbes - 3)) : 0;
+				const cadence = recursive ? turboFileDirectoryPollDelay(Date.now() - probeStart, Math.max(interval, constrained ? 1500 : 1000), constrained) : interval;
+				await delay(Math.max(cadence, backoff));
 			}
 		};
 		void poll();
@@ -11715,7 +11889,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 	private beginRemoteFileGrowthTiming(progressId: string | undefined, connection: ITurboFileSshConnectionOptions, path: string, baselineSize = 0, expectedBytes = 0, onProgress?: (transferredBytes: number) => void, pollIntervalMs = TRANSFER_PROGRESS_EVENT_INTERVAL_MS, initialDelayMs = 0, onActivity?: () => void): () => void {
 		let monitorClient: ISSHClient | undefined;
 		let monitorSftp: ISFTPWrapper | undefined;
-		let reusableDirectorySession: IRemoteDirectorySftpSession | undefined;
+		let monitorLease: IRemoteDirectorySftpSessionLease | undefined;
+		let usePrivateMonitor = false;
 		let stopped = false;
 		const closeOwnedMonitor = (client: ISSHClient, sftp?: ISFTPWrapper): void => {
 			try {
@@ -11725,12 +11900,21 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			}
 			void abortSshClientAndWait(client);
 		};
+		const releaseMonitor = (): void => {
+			monitorLease?.release();
+			if (monitorClient) {
+				closeOwnedMonitor(monitorClient, monitorSftp);
+			}
+			monitorLease = undefined;
+			monitorSftp = undefined;
+			monitorClient = undefined;
+		};
 		const stopGrowthTiming = this.beginTransferGrowthTiming(progressId, async () => {
 			if (stopped) {
 				return 0;
 			}
 			if (!monitorSftp) {
-				const candidateDirectorySession = await this.getReusableDirectorySftpSession(connection);
+				const candidateDirectorySession = usePrivateMonitor ? undefined : await this.getReusableDirectorySftpSession(connection);
 				if (stopped) {
 					if (candidateDirectorySession) {
 						this.touchDirectorySftpSession(candidateDirectorySession.key, candidateDirectorySession.generation);
@@ -11738,7 +11922,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 					return 0;
 				}
 				if (candidateDirectorySession && !candidateDirectorySession.closed) {
-					reusableDirectorySession = candidateDirectorySession;
+					monitorLease = this.leaseDirectorySftpSession(candidateDirectorySession);
 					monitorSftp = candidateDirectorySession.sftp;
 				} else {
 					const configResult = await this.createConnectConfig(connection);
@@ -11768,20 +11952,22 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 					}
 				}
 			}
-			const stat = monitorSftp ? await this.remoteStat(monitorSftp, path) : undefined;
-			return stat?.size ?? 0;
+			try {
+				return (await this.remoteStat(monitorSftp, path)).size;
+			} catch (error) {
+				// A missing file is expected before scp creates it. A broken probe must not
+				// silence progress or trip the transfer watchdog for the rest of the copy.
+				if (!stopped && !isRemotePathMissingError(error)) {
+					usePrivateMonitor = true;
+					releaseMonitor();
+				}
+				throw error;
+			}
 		}, baselineSize, expectedBytes, onProgress, pollIntervalMs, initialDelayMs, undefined, onActivity);
 		return () => {
 			stopped = true;
 			stopGrowthTiming();
-			if (reusableDirectorySession) {
-				this.touchDirectorySftpSession(reusableDirectorySession.key, reusableDirectorySession.generation);
-			} else if (monitorClient) {
-				closeOwnedMonitor(monitorClient, monitorSftp);
-			}
-			monitorSftp = undefined;
-			monitorClient = undefined;
-			reusableDirectorySession = undefined;
+			releaseMonitor();
 		};
 	}
 
@@ -11789,7 +11975,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		// A path probe can run `du` and fall back to a recursive SFTP walk for directories. Keep its
 		// initial cadence coarse so progress observation never competes with data transfer on slow,
 		// low-MaxSessions, or embedded SSH devices. Cheap file-stat probes retain the 50 ms cadence.
-		return this.beginTransferGrowthTiming(progressId, () => this.getRemotePathSizeByCommand(endpoint), baselineSize, expectedBytes, onProgress, pollIntervalMs, initialDelayMs, pollIntervalMs, onActivity);
+		return this.beginTransferGrowthTiming(progressId, () => this.getRemotePathSizeByCommand(endpoint), baselineSize, expectedBytes, onProgress, pollIntervalMs, initialDelayMs, pollIntervalMs, onActivity, true);
 	}
 
 	private isTransferCanceled(progressId: string | undefined): boolean {
@@ -11957,7 +12143,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const previous = this.transferProgressSnapshots.get(progressId);
 		// Coalesce high-frequency byte callbacks in place. Preserve first data, totals, route changes and terminal events.
 		if (!force && previous && previous.lastBytes > 0 && transferredBytes > 0 && (totalBytes === 0 || transferredBytes < totalBytes)
-			&& phase === 'transfer' && !extra.state && !extra.strategy?.startsWith('rsync') && now - previous.lastAt < TRANSFER_PROGRESS_EVENT_INTERVAL_MS) {
+			&& (phase === 'transfer' || phase === 'relay-download' || phase === 'relay-upload') && !extra.state && !extra.strategy?.startsWith('rsync') && now - previous.lastAt < TRANSFER_PROGRESS_EVENT_INTERVAL_MS) {
 			const pending = this.pendingTransferProgress.get(progressId);
 			if (pending && pending.phase === phase && pending.detail === detail && pending.extra.strategy === extra.strategy && pending.totalBytes === totalBytes) {
 				pending.transferredBytes = transferredBytes;
@@ -12774,7 +12960,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		});
 	}
 
-	private async relayRemoteStreamsWithWatchdog(source: { readonly stream: ISSHExecStream; readonly close: Promise<void> }, target: { readonly stream: ISSHExecStream; readonly close: Promise<void> }, onDelta: (delta: number) => void, progressId?: string, input?: Uint8Array): Promise<void> {
+	private async relayRemoteStreamsWithWatchdog(source: { readonly stream: ISSHExecStream; readonly close: Promise<void> }, target: { readonly stream: ISSHExecStream; readonly close: Promise<void> }, onDelta: (delta: number, downloadedBytes: number) => void, progressId?: string, input?: Uint8Array): Promise<void> {
 		const abort = async (): Promise<void> => {
 			await Promise.allSettled([abortSshExecStreamAndWait(source.stream), abortSshExecStreamAndWait(target.stream)]);
 		};
@@ -12786,12 +12972,24 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		try {
 			this.throwIfTransferCanceled(progressId);
 			await watchdog.run(async reportActivity => {
-				const archivePipeline = pipeline(source.stream as unknown as NodeJS.ReadableStream, createProgressPassThrough(delta => {
-					if (delta > 0) {
+				const received = new TurboFileTarPayloadCounter();
+				const forwarded = new TurboFileTarPayloadCounter();
+				const meter = new Transform({
+					highWaterMark: 4 * 1024 * 1024,
+					transform(chunk: Buffer, _encoding, callback) {
+						received.accept(chunk);
 						reportActivity();
+						callback(null, chunk);
 					}
-					onDelta(delta);
-				}), target.stream as unknown as NodeJS.WritableStream);
+				});
+				meter.on('data', (chunk: Buffer) => {
+					const before = forwarded.bytes;
+					forwarded.accept(chunk);
+					if (forwarded.bytes > before) {
+						onDelta(forwarded.bytes - before, received.bytes);
+					}
+				});
+				const archivePipeline = pipeline(source.stream as unknown as NodeJS.ReadableStream, meter, target.stream as unknown as NodeJS.WritableStream);
 				const inputWrite = input ? writeInputToWritableStream(source.stream, input, 'tar relay path list') : Promise.resolve();
 				await Promise.all([archivePipeline, inputWrite, source.close, target.close]);
 			}, REMOTE_DIRECTORY_TRANSFER_INACTIVITY_TIMEOUT_MS, localize('turbofile.tarRelayTimeout', 'Tar relay timed out without stream progress.'));
@@ -13464,14 +13662,16 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}), REMOTE_DIRECTORY_READ_TIMEOUT_MS, `Remote directory read timed out after ${REMOTE_DIRECTORY_READ_TIMEOUT_MS} ms: ${remotePath}`);
 	}
 
-	private async getRemotePathSize(sftp: ISFTPWrapper, remotePath: string, progressId?: string): Promise<number> {
+	private async getRemotePathSize(sftp: ISFTPWrapper, remotePath: string, progressId?: string, onEntry?: (bytes: number) => void): Promise<number> {
 		this.throwIfTransferCanceled(progressId);
 		const stats = await this.remoteStat(sftp, remotePath);
 		this.throwIfTransferCanceled(progressId);
 		if (!stats.isDirectory()) {
+			onEntry?.(stats.size);
 			return stats.size;
 		}
 
+		onEntry?.(0);
 		let total = 0;
 		const entries = await this.readRemoteDirectory(sftp, remotePath);
 		this.throwIfTransferCanceled(progressId);
@@ -13480,8 +13680,13 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			if (entry.filename === '.' || entry.filename === '..') {
 				continue;
 			}
-			if (entry.attrs.isDirectory() || entry.attrs.isFile()) {
-				total += await this.getRemotePathSize(sftp, joinRemotePath(remotePath, entry.filename), progressId);
+			// READDIR already returned the size of regular files. Avoid one serial
+			// network round trip per file when the remote size command is unavailable.
+			if (entry.attrs.isFile() && Number.isSafeInteger(entry.attrs.size) && entry.attrs.size >= 0) {
+				total += entry.attrs.size;
+				onEntry?.(entry.attrs.size);
+			} else if (entry.attrs.isDirectory() || entry.attrs.isFile()) {
+				total += await this.getRemotePathSize(sftp, joinRemotePath(remotePath, entry.filename), progressId, onEntry);
 				this.throwIfTransferCanceled(progressId);
 			}
 		}
@@ -14032,9 +14237,13 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	private async uploadDirectoryConcurrent(endpoint: ITurboFileTransferEndpoint, localPath: string, remotePath: string, onTotal?: (totalBytes: number) => void, onDelta?: (delta: number) => void, progressId?: string): Promise<void> {
+	private async uploadDirectoryConcurrent(endpoint: ITurboFileTransferEndpoint, localPath: string, remotePath: string, onTotal?: (totalBytes: number) => void, onDelta?: (delta: number) => void, progressId?: string, sizeGroupId?: string): Promise<void> {
 		this.throwIfTransferCanceled(progressId);
-		const plan = await this.collectLocalDirectoryTransferPlan(localPath, remotePath, progressId);
+		const pendingPlan = this.collectLocalDirectoryTransferPlan(localPath, remotePath, progressId);
+		if (sizeGroupId) {
+			this.progressScans.observe(sizeGroupId, localPath, pendingPlan);
+		}
+		const plan = await pendingPlan;
 		// Reuse the existing metadata plan. Tiny files use tiny ssh2 buffers, so three
 		// tasks can hide metadata latency on one channel without opening more SSH connections.
 		// Mixed directories and large files keep their original single-task-per-channel path.
@@ -14050,9 +14259,13 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		});
 	}
 
-	private async downloadDirectoryConcurrent(endpoint: ITurboFileTransferEndpoint, remotePath: string, localPath: string, onTotal?: (totalBytes: number) => void, onDelta?: (delta: number) => void, progressId?: string): Promise<void> {
+	private async downloadDirectoryConcurrent(endpoint: ITurboFileTransferEndpoint, remotePath: string, localPath: string, onTotal?: (totalBytes: number) => void, onDelta?: (delta: number) => void, progressId?: string, sizeGroupId?: string): Promise<void> {
 		this.throwIfTransferCanceled(progressId);
-		const plan = await this.withSftp(endpoint, sftp => this.collectRemoteDirectoryTransferPlan(sftp, remotePath, localPath, progressId), progressId);
+		const pendingPlan = this.withSftp(endpoint, sftp => this.collectRemoteDirectoryTransferPlan(sftp, remotePath, localPath, progressId), progressId);
+		if (sizeGroupId) {
+			this.progressScans.observe(sizeGroupId, remotePath, pendingPlan);
+		}
+		const plan = await pendingPlan;
 		onTotal?.(plan.totalBytes);
 		await mapLimit(plan.directories, LOCAL_DIRECTORY_STAT_CONCURRENCY, directory => fsp.mkdir(directory, { recursive: true }));
 		await this.withSftpPool(endpoint, this.getDirectorySftpConnectionCount(plan.files.length, plan.totalBytes), progressId, async pool => {
@@ -14081,19 +14294,46 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		const directories: string[] = [];
 		const files: ILocalDirectoryTransferFile[] = [];
 		let totalBytes = 0;
+		let paddedBytes = 0;
 
-		const walk = async (currentLocalPath: string, currentRemotePath: string): Promise<void> => {
+		const receipt = this.sftpMoveReceipts.get(progressId ?? '');
+		// Moves require a receipt per source directory. Only publish it after a complete scan.
+		const sources = receipt?.sourceKind === 'local' ? [localPath] : undefined;
+		directories.push(remotePath);
+		if (await this.scanUploadTree(localPath, progressId, (relative, type, size) => {
+			const source = join(localPath, relative);
+			const target = joinRemotePath(remotePath, remotePath.includes('\\') && !remotePath.includes('/') ? relative.replaceAll('/', '\\') : relative);
+			if (type === 'F') {
+				files.push({ localPath: source, remotePath: target, size });
+				totalBytes += size;
+				paddedBytes += Math.ceil(size / 512) * 512;
+			} else {
+				directories.push(target);
+				sources?.push(source);
+			}
+		})) {
+			if (sources && receipt) {
+				for (const source of sources) { receipt.directories.add(source); }
+			}
+			return { directories, files, totalBytes, tarBytes: paddedBytes + (directories.length + files.length) * 512 };
+		}
+		files.length = 0;
+		directories.length = 0;
+		totalBytes = 0;
+		paddedBytes = 0;
+		const walk = async (currentLocalPath: string, currentRemotePath: string, slots: number): Promise<void> => {
 			this.throwIfTransferCanceled(progressId);
 			const receipt = this.sftpMoveReceipts.get(progressId ?? '');
 			if (receipt?.sourceKind === 'local') { receipt.directories.add(currentLocalPath); }
 			directories.push(currentRemotePath);
 			const entries = await fsp.readdir(currentLocalPath, { withFileTypes: true });
-			await mapLimit(entries, SFTP_DIRECTORY_DISCOVERY_CONCURRENCY, async entry => {
+			const workers = Math.max(1, Math.min(entries.length, slots));
+			await mapLimit(entries, workers, async entry => {
 				this.throwIfTransferCanceled(progressId);
 				const childLocalPath = join(currentLocalPath, entry.name);
 				const childRemotePath = joinRemotePath(currentRemotePath, entry.name);
 				if (entry.isDirectory()) {
-					await walk(childLocalPath, childRemotePath);
+					await walk(childLocalPath, childRemotePath, Math.floor(slots / workers));
 					return;
 				}
 				if (!entry.isFile()) {
@@ -14101,6 +14341,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				}
 				const stat = await fsp.stat(childLocalPath);
 				totalBytes += stat.size;
+				paddedBytes += Math.ceil(stat.size / 512) * 512;
 				files.push({
 					localPath: childLocalPath,
 					remotePath: childRemotePath,
@@ -14109,22 +14350,24 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			});
 		};
 
-		await walk(localPath, remotePath);
-		return { directories, files, totalBytes };
+		await walk(localPath, remotePath, localTransferWorkerLimit(SFTP_DIRECTORY_DISCOVERY_CONCURRENCY, availableParallelism(), freemem(), true));
+		return { directories, files, totalBytes, tarBytes: paddedBytes + (directories.length + files.length) * 512 };
 	}
 
 	private async collectRemoteDirectoryTransferPlan(sftp: ISFTPWrapper, remotePath: string, localPath: string, progressId?: string): Promise<IRemoteDirectoryTransferPlan> {
 		const directories: string[] = [];
 		const files: IRemoteDirectoryTransferFile[] = [];
 		let totalBytes = 0;
+		let paddedBytes = 0;
 
-		const walk = async (currentRemotePath: string, currentLocalPath: string): Promise<void> => {
+		const walk = async (currentRemotePath: string, currentLocalPath: string, slots: number): Promise<void> => {
 			this.throwIfTransferCanceled(progressId);
 			const receipt = this.sftpMoveReceipts.get(progressId ?? '');
 			if (receipt?.sourceKind === 'ssh') { receipt.directories.add(currentRemotePath); }
 			directories.push(currentLocalPath);
 			const entries = await this.readRemoteDirectory(sftp, currentRemotePath);
-			await mapLimit(entries, SFTP_DIRECTORY_DISCOVERY_CONCURRENCY, async entry => {
+			const workers = Math.max(1, Math.min(entries.length, slots));
+			await mapLimit(entries, workers, async entry => {
 				this.throwIfTransferCanceled(progressId);
 				if (entry.filename === '.' || entry.filename === '..') {
 					return;
@@ -14132,13 +14375,14 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 				const childRemotePath = joinRemotePath(currentRemotePath, entry.filename);
 				const childLocalPath = join(currentLocalPath, entry.filename);
 				if (entry.attrs.isDirectory()) {
-					await walk(childRemotePath, childLocalPath);
+					await walk(childRemotePath, childLocalPath, Math.floor(slots / workers));
 					return;
 				}
 				if (!entry.attrs.isFile() && !entry.attrs.isSymbolicLink()) {
 					return;
 				}
 				totalBytes += entry.attrs.size;
+				paddedBytes += Math.ceil(entry.attrs.size / 512) * 512;
 				files.push({
 					remotePath: childRemotePath,
 					localPath: childLocalPath,
@@ -14147,8 +14391,8 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			});
 		};
 
-		await walk(remotePath, localPath);
-		return { directories, files, totalBytes };
+		await walk(remotePath, localPath, localTransferWorkerLimit(SFTP_DIRECTORY_DISCOVERY_CONCURRENCY, availableParallelism(), freemem(), true));
+		return { directories, files, totalBytes, tarBytes: paddedBytes + (directories.length + files.length) * 512 };
 	}
 
 	private async ensureRemoteDirectoriesForUpload(endpoint: ITurboFileTransferEndpoint, fallbackSftp: ISFTPWrapper, directories: readonly string[], progressId?: string): Promise<void> {
@@ -14182,7 +14426,9 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 		this.throwIfTransferCanceled(progressId);
 
-		const desiredConnections = Math.max(1, Math.min(requestedConnections, SFTP_DIRECTORY_TRANSFER_CONNECTIONS));
+		// SFTP workers mostly wait for remote file operations. Allow two per CPU
+		// while retaining the same free-memory ceiling as native processes.
+		const desiredConnections = localTransferWorkerLimit(Math.min(requestedConnections, SFTP_DIRECTORY_TRANSFER_CONNECTIONS), availableParallelism(), freemem(), true);
 		const reusableLease = await this.acquireTransferSession(endpoint, progressId);
 		const configResultPromise = desiredConnections > 1 ? this.createConnectConfig(endpoint.connection) : undefined;
 		const clients: ISSHClient[] = [];
@@ -14381,31 +14627,33 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		}
 	}
 
-	private async uploadDirectory(sftp: ISFTPWrapper, localPath: string, remotePath: string, onDelta?: (delta: number) => void, progressId?: string): Promise<void> {
+	private async uploadDirectory(sftp: ISFTPWrapper, localPath: string, remotePath: string, onDelta?: (delta: number) => void, progressId?: string, slots = localTransferWorkerLimit(SFTP_DIRECTORY_ENTRY_CONCURRENCY)): Promise<void> {
 		this.throwIfTransferCanceled(progressId);
 		const receipt = this.sftpMoveReceipts.get(progressId ?? '');
 		if (receipt?.sourceKind === 'local') { receipt.directories.add(localPath); }
 		await this.ensureRemoteDirectory(sftp, remotePath);
 		const entries = await fsp.readdir(localPath, { withFileTypes: true });
-		await mapLimit(entries, SFTP_DIRECTORY_ENTRY_CONCURRENCY, async entry => {
+		const workers = Math.max(1, Math.min(entries.length, slots));
+		await mapLimit(entries, workers, async entry => {
 			this.throwIfTransferCanceled(progressId);
 			const localChild = join(localPath, entry.name);
 			const remoteChild = joinRemotePath(remotePath, entry.name);
 			if (entry.isDirectory()) {
-				await this.uploadDirectory(sftp, localChild, remoteChild, onDelta, progressId);
+				await this.uploadDirectory(sftp, localChild, remoteChild, onDelta, progressId, Math.floor(slots / workers));
 			} else if (entry.isFile()) {
 				await this.fastPut(sftp, localChild, remoteChild, this.createSftpTransferOptions(onDelta, progressId), progressId);
 			}
 		});
 	}
 
-	private async downloadDirectory(sftp: ISFTPWrapper, remotePath: string, localPath: string, onDelta?: (delta: number) => void, progressId?: string): Promise<void> {
+	private async downloadDirectory(sftp: ISFTPWrapper, remotePath: string, localPath: string, onDelta?: (delta: number) => void, progressId?: string, slots = localTransferWorkerLimit(SFTP_DIRECTORY_ENTRY_CONCURRENCY)): Promise<void> {
 		this.throwIfTransferCanceled(progressId);
 		const receipt = this.sftpMoveReceipts.get(progressId ?? '');
 		if (receipt?.sourceKind === 'ssh') { receipt.directories.add(remotePath); }
 		await fsp.mkdir(localPath, { recursive: true });
 		const entries = await this.readRemoteDirectory(sftp, remotePath);
-		await mapLimit(entries, SFTP_DIRECTORY_ENTRY_CONCURRENCY, async entry => {
+		const workers = Math.max(1, Math.min(entries.length, slots));
+		await mapLimit(entries, workers, async entry => {
 			this.throwIfTransferCanceled(progressId);
 			if (entry.filename === '.' || entry.filename === '..') {
 				return;
@@ -14413,7 +14661,7 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			const remoteChild = joinRemotePath(remotePath, entry.filename);
 			const localChild = join(localPath, entry.filename);
 			if (entry.attrs.isDirectory()) {
-				await this.downloadDirectory(sftp, remoteChild, localChild, onDelta, progressId);
+				await this.downloadDirectory(sftp, remoteChild, localChild, onDelta, progressId, Math.floor(slots / workers));
 			} else if (entry.attrs.isFile() || entry.attrs.isSymbolicLink()) {
 				await fsp.mkdir(dirname(localChild), { recursive: true });
 				await this.fastGet(sftp, remoteChild, localChild, this.createSftpTransferOptions(onDelta, progressId), progressId);
@@ -14524,10 +14772,22 @@ class ScpProtocolReader {
 	private closed = false;
 	private streamError: Error | undefined;
 
+	private bufferedBytes = 0;
+	private paused = false;
+
+	private readonly stream: ISSHExecStream;
+
 	constructor(stream: ISSHExecStream, onData?: () => void) {
+		this.stream = stream;
 		stream.on('data', data => {
 			const chunk = typeof data === 'string' ? Buffer.from(data) : data;
 			this.chunks.push(chunk);
+			this.bufferedBytes += chunk.byteLength;
+			// Bound the SSH receive queue when local disk writes lag behind the network.
+			if (!this.paused && this.bufferedBytes >= 4 * 1024 * 1024) {
+				this.paused = true;
+				stream.pause();
+			}
 			if (chunk.byteLength > 0) {
 				onData?.();
 			}
@@ -14554,10 +14814,15 @@ class ScpProtocolReader {
 
 	async readLine(): Promise<string> {
 		const parts: Buffer[] = [];
+		let length = 0;
 		for (;;) {
 			await this.waitForData();
 			const chunk = this.chunks[0];
 			const newlineIndex = chunk.indexOf(10);
+			length += newlineIndex < 0 ? chunk.byteLength : newlineIndex;
+			if (length > 64 * 1024) {
+				throw new Error('SCP control line exceeds 64 KiB.');
+			}
 			if (newlineIndex >= 0) {
 				parts.push(this.takeFromFirstChunk(newlineIndex + 1));
 				return Buffer.concat(parts).toString('utf8').replace(/\n$/, '').replace(/\r$/, '');
@@ -14599,12 +14864,17 @@ class ScpProtocolReader {
 
 	private takeFromFirstChunk(byteLength: number): Buffer {
 		const chunk = this.chunks[0];
+		const head = chunk.subarray(0, byteLength);
 		if (byteLength >= chunk.byteLength) {
 			this.chunks.shift();
-			return chunk;
+		} else {
+			this.chunks[0] = chunk.subarray(byteLength);
 		}
-		const head = chunk.subarray(0, byteLength);
-		this.chunks[0] = chunk.subarray(byteLength);
+		this.bufferedBytes -= head.byteLength;
+		if (this.paused && this.bufferedBytes <= 1024 * 1024 && !this.closed) {
+			this.paused = false;
+			this.stream.resume();
+		}
 		return head;
 	}
 
@@ -15838,31 +16108,6 @@ function abortSshExecStreamAndWait(stream: ISSHExecStream | undefined, timeoutMs
 	return closed;
 }
 
-function destroyNodeStreamAndWait(stream: { readonly closed?: boolean; destroy(error?: Error): unknown; once(event: 'close' | 'error', listener: () => void): unknown }, error: Error, timeoutMs = 3000): Promise<void> {
-	if (stream.closed) {
-		return Promise.resolve();
-	}
-	return new Promise(resolve => {
-		let settled = false;
-		const finish = (): void => {
-			if (settled) {
-				return;
-			}
-			settled = true;
-			clearTimeout(timer);
-			resolve();
-		};
-		const timer = setTimeout(finish, timeoutMs);
-		stream.once('close', finish);
-		stream.once('error', finish);
-		try {
-			stream.destroy(error);
-		} catch {
-			finish();
-		}
-	});
-}
-
 function runLocalCommandBuffer(command: string, args: string[], maxBuffer = 10 * 1024 * 1024): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
 		execFile(command, args, { windowsHide: true, maxBuffer, encoding: 'buffer' }, (error, stdout, stderr) => {
@@ -16290,35 +16535,45 @@ function buildPosixCopyCommand(sourcePath: string, targetPath: string, reportPro
 	const source = quotePosixShellArg(sourcePath);
 	const target = quotePosixShellArg(targetPath);
 	const parent = quotePosixShellArg(getRemoteParentPath(targetPath));
-	if (reportProgress) {
-		const progressCopy = [
-			'tf_copy_pid=',
-			'tf_cleanup() { if [ -n "$tf_copy_pid" ]; then kill "$tf_copy_pid" 2>/dev/null || true; wait "$tf_copy_pid" 2>/dev/null || true; fi; }',
-			"trap 'tf_cleanup; exit 130' HUP INT TERM",
-			'tf_run_copy() {',
-			'  "$@" &',
-			'  tf_copy_pid=$!',
-			'  tf_copy_last=0',
-			'  while [ -r "/proc/$tf_copy_pid/stat" ]; do',
-			"    tf_copy_state=$(awk '{ print $3 }' \"/proc/$tf_copy_pid/stat\" 2>/dev/null || true)",
-			// mawk's default print format switches to scientific notation above 2 GiB.
-			// The shell and wire protocol require an exact decimal integer counter.
-			"    tf_copy_bytes=$(awk '$1 == \"rchar:\" { r=$2 } $1 == \"wchar:\" { w=$2 } $1 == \"read_bytes:\" { rb=$2 } $1 == \"write_bytes:\" { wb=$2 } END { m=r; if (w>m) m=w; if (rb>m) m=rb; if (wb>m) m=wb; printf \"%.0f\\n\", m+0 }' \"/proc/$tf_copy_pid/io\" 2>/dev/null || true)",
-			'    case "$tf_copy_bytes" in \'\'|*[!0-9]*) tf_copy_bytes=0 ;; esac',
-			'    if [ "$tf_copy_bytes" -gt "$tf_copy_last" ]; then tf_copy_last=$tf_copy_bytes; printf \'TURBOFILE_COPY_BYTES=%s\\n\' "$tf_copy_bytes" >&2; fi',
-			'    [ "$tf_copy_state" = Z ] && break',
-			'    sleep 0.5',
-			'  done',
-			'  wait "$tf_copy_pid"',
-			'  tf_copy_status=$?',
-			'  tf_copy_pid=',
-			'  return "$tf_copy_status"',
-			'}',
-			`tf_run_copy cp -a --reflink=auto --sparse=always ${source} ${target} || tf_run_copy cp -a ${source} ${target}`
-		].join('\n');
-		return `mkdir -p ${parent} && (${progressCopy})`;
+	const copy = 'cp -a --reflink=auto --sparse=always "$1" "$2" 2>/dev/null || cp -a "$1" "$2"';
+	const plain = `sh -c ${quotePosixShellArg(copy)} _ ${source} ${target}`;
+	if (!reportProgress) {
+		return `mkdir -p ${parent} && ${plain}`;
 	}
-	return `mkdir -p ${parent} && (cp -a --reflink=auto --sparse=always ${source} ${target} 2>/dev/null || cp -a ${source} ${target})`;
+	const tracked = `${buildPosixHeartbeatFunction('copy')}\ntf_copy() { ${copy}; }\nrun_with_heartbeat tf_copy "$1" "$2"`;
+	return `mkdir -p ${parent} && if [ -r /proc/self/io ] && command -v bash >/dev/null 2>&1; then BASH_ENV=/dev/null bash --noprofile --norc -c ${quotePosixShellArg(tracked)} _ ${source} ${target}; else ${plain}; fi`;
+}
+
+function buildBatchTargetSizeProbe(paths: string[]): { command: string; input: Uint8Array } {
+	if (paths.some(looksLikeWindowsPath)) {
+		const script = [
+			...buildPowerShellUtf8JsonInput('paths'),
+			'[Int64]$size=0',
+			'foreach ($p in $paths) {',
+			'  if ([IO.File]::Exists($p)) { $size+=(Get-Item -Force -LiteralPath $p).Length }',
+			'  elseif ([IO.Directory]::Exists($p)) { Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { $size+=$_.Length } }',
+			'}',
+			'$size'
+		].join('\n');
+		return { command: buildPowerShellCommand(withPowerShellDefaults(script)), input: Buffer.from(JSON.stringify(paths)) };
+	}
+	// Missing paths are normal while the command is working through its manifest.
+	const find = `if find /dev/null -printf '' 2>/dev/null; then find "$@" -type f -printf '%s\\n'; else find "$@" -type f -print0 | xargs -0 -r stat -c %s; fi`;
+	const command = `LC_ALL=C xargs -0 -r sh -c ${quotePosixShellArg(find)} _ 2>/dev/null | awk '{s+=$1} END {printf "%.0f\\n", s+0}'`;
+	return { command, input: Buffer.from(paths.map(p => p.startsWith('/') ? p : `./${p}`).join('\0') + '\0') };
+}
+
+function createRemoteCopyProgressReader(report: (bytes: number) => void): (chunk: string) => void {
+	let fragment = '';
+	return chunk => {
+		const output = fragment + chunk;
+		const end = output.lastIndexOf('\n') + 1;
+		fragment = output.slice(end).slice(-4096);
+		const bytes = parseRemoteCopyProgressBytes(output.slice(0, end));
+		if (bytes > 0) {
+			report(bytes);
+		}
+	};
 }
 
 function parseRemoteCopyProgressBytes(output: string): number {
@@ -16955,8 +17210,8 @@ function buildPosixDeleteManyFromInputCommand(recursive: boolean): string {
 
 function buildPosixMoveManyIntoDirectoryFromInputCommand(targetDirectory: string, reportProgress = false): string {
 	const target = quotePosixShellArg(targetDirectory);
-	const runMove = reportProgress ? 'if [ -r /proc/self/io ] && command -v awk >/dev/null 2>&1; then tf_move_supervisor=$PPID; tf_run_move mv -n -- "$@" "$0"; else run_with_heartbeat mv -n -- "$@" "$0"; fi' : 'run_with_heartbeat mv -n -- "$@" "$0"';
-	const script = `${buildPosixHeartbeatFunction()}; ${reportProgress ? `${buildPosixMoveProgressFunction()}; ` : ''}status=0; ${runMove} || status=$?; if [ "$status" -eq 0 ]; then for source in "$@"; do if [ -e "$source" ] || [ -L "$source" ]; then status=74; break; fi; done; fi; [ "$status" -eq 0 ] && printf "." >&2; exit "$status"`;
+	const runMove = 'run_with_heartbeat mv -n -- "$@" "$0"';
+	const script = `${buildPosixHeartbeatFunction(reportProgress ? 'move' : undefined)}; status=0; ${runMove} || status=$?; if [ "$status" -eq 0 ]; then for source in "$@"; do if [ -e "$source" ] || [ -L "$source" ]; then status=74; break; fi; done; fi; [ "$status" -eq 0 ] && printf "." >&2; exit "$status"`;
 	return `mkdir -p -- ${target} && LC_ALL=C xargs -0 -r -n 128 bash -c ${quotePosixShellArg(script)} ${target}`;
 }
 
@@ -16972,7 +17227,7 @@ function buildPosixSizeCommand(path: string): string {
 
 function buildPosixContentSizeCommand(path: string): string {
 	const quotedPath = quotePosixShellArg(path);
-	return `p=${quotedPath}; if [ -d "$p" ]; then sizes=$(find "$p" -type f -printf '%s\\n') || exit $?; printf '%s\\n' "$sizes" | awk '{s += $1} END {printf "%.0f\\n", s + 0}'; elif [ -f "$p" ] || [ -L "$p" ]; then stat -c '%s' -- "$p"; else echo 'Path not found' >&2; exit 2; fi`;
+	return `p=${quotedPath}; if [ -d "$p" ]; then (find "$p" -type f -printf '%s\\n' && echo END) | awk '$1=="END" {done=1; next} {s += $1} END {if (!done) exit 1; printf "%.0f\\n", s + 0}'; elif [ -f "$p" ] || [ -L "$p" ]; then stat -c '%s' -- "$p"; else echo 'Path not found' >&2; exit 2; fi`;
 }
 
 function buildPosixHumanSizeCommand(path: string): string {
@@ -17645,15 +17900,7 @@ async function getLocalPathSize(path: string): Promise<number> {
 		return stat.size;
 	}
 
-	const entries = await fsp.readdir(path, { withFileTypes: true });
-	const sizes = await mapLimit(entries, LOCAL_DIRECTORY_STAT_CONCURRENCY, async entry => {
-		const childPath = join(path, entry.name);
-		if (entry.isDirectory() || entry.isFile()) {
-			return getLocalPathSize(childPath);
-		}
-		return 0;
-	});
-	return sizes.reduce((total, size) => total + size, 0);
+	return await tryMeasureTurboFileWindowsDirectory(app?.getAppPath(), path) ?? measureTurboFileDirectory(path);
 }
 
 function buildWindowsDirectorySizeRobocopyArgs(sourcePath: string, destinationPath: string): string[] {

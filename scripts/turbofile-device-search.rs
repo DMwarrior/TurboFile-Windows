@@ -76,7 +76,7 @@ pub fn run() -> io::Result<()> {
 		stopped: AtomicBool::new(false),
 		opened: AtomicBool::new(false),
 		skipped: AtomicBool::new(false),
-		hits: Mutex::new(0),
+		output: Mutex::new((0, io::BufWriter::with_capacity(16 * 1024, io::stdout()))),
 	};
 	// Leave room for the renderer and transfers. Never use more than four readers.
 	let workers = thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4));
@@ -95,7 +95,9 @@ pub fn run() -> io::Result<()> {
 	} else {
 		"done"
 	};
-	write!(io::stdout(), "!{}:{}\0", status, search.hits.into_inner().unwrap())
+	let (hits, mut out) = search.output.into_inner().unwrap();
+	write!(out, "!{status}:{hits}\0")?;
+	out.flush()
 }
 
 struct Queue {
@@ -112,7 +114,7 @@ struct Search<'a> {
 	stopped: AtomicBool,
 	opened: AtomicBool,
 	skipped: AtomicBool,
-	hits: Mutex<usize>,
+	output: Mutex<(usize, io::BufWriter<io::Stdout>)>,
 }
 
 impl Search<'_> {
@@ -147,6 +149,7 @@ impl Search<'_> {
 
 	fn scan(&self, parent: &Path, children: &mut Vec<PathBuf>) -> io::Result<()> {
 		let entries = std::fs::read_dir(parent)?;
+		let mut matched = 0usize;
 		self.opened.store(true, Ordering::Relaxed);
 		for entry in entries {
 			if self.stopped.load(Ordering::Relaxed) {
@@ -164,16 +167,20 @@ impl Search<'_> {
 				continue;
 			}
 			if matches_name(&name, &self.words) {
-				let mut hits = self.hits.lock().unwrap();
+				let path = parent.join(&name);
+				let mut output = self.output.lock().unwrap();
+				let (hits, out) = &mut *output;
 				if *hits >= self.limit {
 					break;
 				}
-				let path = parent.join(&name);
-				let mut out = io::stdout().lock();
 				out.write_all(path.to_str().ok_or(io::ErrorKind::InvalidData)?.as_bytes())?;
 				out.write_all(&[0])?;
-				out.flush()?;
 				*hits += 1;
+				matched += 1;
+				// Flush the first hit in each folder immediately. Coalesce dense results into bounded pipe writes.
+				if matched == 1 || matched % 32 == 0 {
+					out.flush()?;
+				}
 				if *hits == self.limit {
 					self.stopped.store(true, Ordering::Relaxed);
 					break;
@@ -187,6 +194,9 @@ impl Search<'_> {
 			if meta.is_dir() && meta.file_attributes() & super::REPARSE_POINT == 0 {
 				children.push(parent.join(name));
 			}
+		}
+		if matched > 1 && matched % 32 != 0 {
+			self.output.lock().unwrap().1.flush()?;
 		}
 		Ok(())
 	}

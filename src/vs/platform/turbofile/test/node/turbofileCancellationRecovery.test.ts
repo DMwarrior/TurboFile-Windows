@@ -7,7 +7,7 @@ import * as assert from 'assert';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Duplex, PassThrough } from 'stream';
+import { Duplex, PassThrough, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { randomUUID } from 'crypto';
 import * as sinon from 'sinon';
@@ -16,6 +16,7 @@ import { localize } from '../../../../nls.js';
 import { ITurboFileFileOperationResult, ITurboFileSshConnectionOptions } from '../../common/turbofile.js';
 import { TurboFileOperationWatchdog } from '../../common/turbofileOperationWatchdog.js';
 import { withTurboFileTimeout } from '../../common/turbofileTimeout.js';
+import { turboFileSftpWindow, TurboFileTarPayloadCounter } from '../../node/turbofileTransferResources.js';
 
 /** A broken transport can stop emitting close/error as well as its request callbacks. */
 class SilentClient extends EventEmitter {
@@ -123,6 +124,8 @@ interface ITransferOptions {
 }
 
 interface IServiceHarness {
+	reader(stream: ScpStream): { readBytes(size: number): Promise<Buffer> };
+	limit(request: number, cores: number, free: number): number;
 	installGuard(client: SilentClient, guard: () => Promise<void>): void;
 	abortClient(client: SilentClient): Promise<void>;
 	readonly transferCancelHandlers: Map<string, Set<() => void | Promise<void>>>;
@@ -135,6 +138,8 @@ interface IServiceHarness {
 	abortDirectorySftpSessionAndWait(session: ISession): Promise<void>;
 	getSftpOperationWatchdog(sftp: SilentSftp, client: SilentClient): TurboFileOperationWatchdog;
 	remoteStat(sftp: SilentSftp, remotePath: string): Promise<{ size: number }>;
+	getRemotePathSize(sftp: SilentSftp, remotePath: string, progressId?: string): Promise<number>;
+	readRemoteDirectory(sftp: SilentSftp, remotePath: string): Promise<{ filename: string; attrs: object }[]>;
 	fastPutRaw(sftp: SilentSftp, localPath: string, remotePath: string, options: ITransferOptions): Promise<void>;
 	createSftpTransferOptions(onDelta: (delta: number) => void, progressId: string): ITransferOptions;
 	forwardIn(client: SilentClient, host: string, port: number, progressId?: string): Promise<number>;
@@ -159,7 +164,7 @@ function createServiceHarness(charsetProbe: Promise<string[]> = Promise.resolve(
 	const methodNames = new Set([
 		'cancelTransfer', 'registerTransferCancelHandler', 'isTransferCanceled', 'throwIfTransferCanceled', 'clearTaskCancellation',
 		'abortDirectorySftpSessionAndWait', 'getSftpOperationWatchdog', 'remoteStat', 'forwardIn', 'unforwardIn',
-		'fastPutRaw', 'createSftpTransferOptions',
+		'fastPutRaw', 'createSftpTransferOptions', 'getRemotePathSize',
 		'openRemoteCommandStream', 'relayRemoteStreamsWithWatchdog', 'runNativeTransferWithWatchdog', 'runNativeLocalTarUpload',
 		'runNativeLocalTarUploadChunk', 'runNativeLocalTarZstdUploadChunk', 'runCancelableLocalCommand',
 		'pipeNativeTarDownload', 'pipeRemoteTarDownload', 'uploadFileWithScpProtocolOnClient',
@@ -168,15 +173,15 @@ function createServiceHarness(charsetProbe: Promise<string[]> = Promise.resolve(
 	const declarationNames = new Set([
 		'TurboFileTransferCanceledError', 'abortSshClientAndWait', 'abortSshExecStreamAndWait',
 		'createProgressPassThrough', 'writeInputToWritableStream', 'formatLocalCommandError', 'formatTransferProcessFailure',
-		'ScpProtocolReader', 'readScpResponse', 'readScpFileHeader', 'writeScpData', 'waitForScpClose',
-		'ensureLocalParentDirectory', 'ensureLocalDirectory', 'isLocalFilesystemRoot', 'formatScpMode', 'sanitizeScpFileName'
+		'localTransferWorkerLimit', 'ScpProtocolReader', 'readScpResponse', 'readScpFileHeader', 'writeScpData', 'waitForScpClose',
+		'ensureLocalParentDirectory', 'ensureLocalDirectory', 'isLocalFilesystemRoot', 'formatScpMode', 'sanitizeScpFileName', 'joinRemotePath'
 	]);
 	const methods: string[] = [];
 	const declarations: string[] = [];
 	const constantNames = new Set([
 		'SFTP_LARGE_FILE_THRESHOLD', 'SFTP_LARGE_TRANSFER_CONCURRENCY', 'SFTP_TRANSFER_CONCURRENCY',
 		'SFTP_COMPAT_TRANSFER_CONCURRENCY', 'SFTP_LARGE_TRANSFER_CHUNK_SIZE', 'SFTP_TRANSFER_CHUNK_SIZE',
-		'SFTP_COMPAT_TRANSFER_CHUNK_SIZE', 'DIRECT_TRANSFER_STALL_CHECK_INTERVAL_MS', 'WARM_SCP_TARGET_DIRECTORY_CONFLICT_MARKER'
+		'SFTP_COMPAT_TRANSFER_CHUNK_SIZE', 'DIRECT_TRANSFER_STALL_CHECK_INTERVAL_MS', 'WARM_TRANSFER_CHANNEL_OPEN_TIMEOUT_MS', 'WARM_SCP_TARGET_DIRECTORY_CONFLICT_MARKER'
 	]);
 	const constants: string[] = [];
 	const visit = (node: ts.Node): void => {
@@ -202,6 +207,8 @@ function createServiceHarness(charsetProbe: Promise<string[]> = Promise.resolve(
 		${constants.join('\n')}
 		${declarations.join('\n')}
 		class Harness {
+			reader(stream) { return new ScpProtocolReader(stream); }
+			limit(request, cores, free) { return localTransferWorkerLimit(request, cores, free); }
 			installGuard(client, guard) { sshOwnedProcessAbortGuards.set(client, new Set([guard])); }
 			abortClient(client) { return abortSshClientAndWait(client); }
 			transferCancellationRequests = new Set();
@@ -213,19 +220,19 @@ function createServiceHarness(charsetProbe: Promise<string[]> = Promise.resolve(
 			${methods.join('\n')}
 		}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 	const Harness: new () => IServiceHarness = new Function(
-		'TurboFileOperationWatchdog', 'withTurboFileTimeout', 'localize', 'PassThrough', 'pipeline', 'charsetProbe', 'spawn', 'testClient',
+		'TurboFileOperationWatchdog', 'withTurboFileTimeout', 'localize', 'PassThrough', 'Transform', 'TurboFileTarPayloadCounter', 'pipeline', 'charsetProbe', 'spawn', 'testClient',
 		'resolveLocalSshTool', 'withNativeOpenSshArgs', 'waitForLocalProcessClose', 'killLocalProcessTree',
 		'SFTP_REQUEST_TIMEOUT_MS', 'REMOTE_FILE_TRANSFER_INACTIVITY_TIMEOUT_MS',
 		'REMOTE_DIRECTORY_TRANSFER_INACTIVITY_TIMEOUT_MS', 'REMOTE_EXEC_CHANNEL_OPEN_TIMEOUT_MS',
 		'TRANSFER_CANCELED_MESSAGE', 'LOCAL_TAR_ZSTD_LEVEL',
-		'fsp', 'dirname', 'randomUUID',
+		'fsp', 'dirname', 'randomUUID', 'turboFileSftpWindow',
 		`${code}; return Harness;`
-	)(TurboFileOperationWatchdog, withTurboFileTimeout, localize, PassThrough, pipeline, charsetProbe, onSpawn, testClient,
+	)(TurboFileOperationWatchdog, withTurboFileTimeout, localize, PassThrough, Transform, TurboFileTarPayloadCounter, pipeline, charsetProbe, onSpawn, testClient,
 		async () => ({ executable: 'ssh', env: {} }),
 		async (_connection: ITurboFileSshConnectionOptions, _tool: ILocalTool, _command: string, task: (args: string[], env: NodeJS.ProcessEnv) => Promise<void>) => task([], {}),
 		() => new Promise<void>(() => undefined), async () => undefined,
 		30000, 120000, 600000, 30000, 'Transfer canceled.', 1,
-		fs.promises, path.dirname, randomUUID);
+		fs.promises, path.dirname, randomUUID, turboFileSftpWindow);
 	return new Harness();
 }
 
@@ -238,6 +245,27 @@ suite('TurboFileCancellationRecovery', () => {
 
 	teardown(() => {
 		clock.restore();
+	});
+
+	test('low-resource hosts limit native workers and a slow disk applies backpressure to SCP', async () => {
+		const service = createServiceHarness();
+		const mib = 1024 ** 2;
+		assert.strictEqual(service.limit(12, 2, 8192 * mib), 1);
+		assert.strictEqual(service.limit(12, 32, 512 * mib), 1);
+		assert.strictEqual(service.limit(12, 32, 1500 * mib), 2);
+		assert.strictEqual(service.limit(12, 32, 8192 * mib), 12);
+		const stream = new ScpStream();
+		const reader = service.reader(stream);
+		for (let i = 0; i < 4; i++) {
+			stream.emit('data', Buffer.alloc(mib, i));
+		}
+		assert.ok(stream.isPaused());
+		assert.strictEqual((await reader.readBytes(2 * mib))[mib], 1);
+		assert.ok(stream.isPaused());
+		assert.strictEqual((await reader.readBytes(mib))[0], 2);
+		assert.ok(!stream.isPaused());
+		assert.strictEqual((await reader.readBytes(mib))[0], 3);
+		stream.destroy();
 	});
 
 	test('concurrent client abort handlers wait for one owned-process confirmation before disconnecting', async () => {
@@ -270,6 +298,24 @@ suite('TurboFileCancellationRecovery', () => {
 		await clock.tickAsync(3000);
 		assert.strictEqual((await canceled).ok, true);
 		assert.strictEqual(client.destroyed, true);
+	});
+
+	test('SFTP size fallback reuses regular file attributes, checks missing sizes and skips links', async () => {
+		const service = createServiceHarness();
+		const calls: string[] = [];
+		const attrs = (kind: string, size: number) => ({ size, isDirectory: () => kind === 'dir', isFile: () => kind === 'file' });
+		service.remoteStat = async (_sftp, remotePath) => {
+			calls.push(remotePath);
+			return remotePath === '/root/sub/unknown' ? attrs('file', 7) : attrs('dir', 4096);
+		};
+		service.readRemoteDirectory = async (_sftp, remotePath) => remotePath === '/root' ? [
+			{ filename: 'known', attrs: attrs('file', 4294967297) },
+			{ filename: 'empty', attrs: attrs('file', 0) },
+			{ filename: 'link', attrs: attrs('link', 5) },
+			{ filename: 'sub', attrs: attrs('dir', 4096) }
+		] : [{ filename: 'unknown', attrs: attrs('file', NaN) }];
+		assert.strictEqual(await service.getRemotePathSize(new SilentSftp(), '/root'), 4294967304);
+		assert.deepStrictEqual(calls, ['/root', '/root/sub', '/root/sub/unknown']);
 	});
 
 	test('cancel rejects a pending SFTP request even when transport close events are lost', async () => {
@@ -416,23 +462,26 @@ suite('TurboFileCancellationRecovery', () => {
 		assert.deepStrictEqual({ handlers: service.transferCancelHandlers.size, timers: clock.countTimers() }, { handlers: 0, timers: 0 });
 	});
 
-	test('ssh2 tar download cancellation releases both a stalled pipeline and lost remote close', async () => {
-		const client = new SilentClient();
-		const source = new CommandStream();
-		const tar = new CommandProcess();
-		const service = createServiceHarness(Promise.resolve([]), () => tar, client);
-		const download = assert.rejects(service.pipeRemoteTarDownload({}, 'fixture', [], 'remote-download-task'), /canceled/i);
-		await clock.tickAsync(0);
-		client.execCallback?.(undefined, source);
-		await clock.tickAsync(0);
-		const canceled = service.cancelTransfer('remote-download-task');
-		await clock.tickAsync(3000);
-		await Promise.all([canceled, download]);
-		source.destroy();
-		tar.stdin.destroy();
-		await clock.tickAsync(0);
-		assert.deepStrictEqual({ handlers: service.transferCancelHandlers.size, timers: clock.countTimers(), destroyed: client.destroyed }, { handlers: 0, timers: 0, destroyed: true });
-	});
+	for (const borrowed of [false, true]) {
+		test(`ssh2 tar download cancellation stops a stalled pipeline (borrowed session: ${borrowed})`, async () => {
+			const client = new SilentClient();
+			const source = new CommandStream();
+			const tar = new CommandProcess();
+			const service = createServiceHarness(Promise.resolve([]), () => tar, client);
+			const config = borrowed ? { session: { client, sftp: new SilentSftp() } } : {};
+			const download = assert.rejects(service.pipeRemoteTarDownload(config, 'fixture', [], 'remote-download-task'), /canceled/i);
+			await clock.tickAsync(0);
+			client.execCallback?.(undefined, source);
+			await clock.tickAsync(0);
+			const canceled = service.cancelTransfer('remote-download-task');
+			await clock.tickAsync(3000);
+			await Promise.all([canceled, download]);
+			source.destroy();
+			tar.stdin.destroy();
+			await clock.tickAsync(0);
+			assert.deepStrictEqual({ handlers: service.transferCancelHandlers.size, timers: clock.countTimers(), destroyed: client.destroyed }, { handlers: 0, timers: 0, destroyed: true });
+		});
+	}
 
 	test('growing target bytes keep a quiet native command alive beyond its inactivity budget', async () => {
 		const child = new CommandProcess();

@@ -113,6 +113,29 @@ suite('TurboFile recursive folder search', () => {
 	});
 
 	if (process.platform === 'win32' && process.arch === 'x64') {
+		test('Rust publishes the first result immediately and flushes incomplete batches in sibling directories', async () => {
+			const root = await fs.mkdtemp(join(tmpdir(), 'turbofile-batches-'));
+			try {
+				const expected: string[] = [];
+				for (const folder of ['one', 'two']) {
+					const dir = join(root, folder);
+					await fs.mkdir(dir);
+					for (let i = 0; i < 37; i++) {
+						const file = join(dir, `样本-${i}.png`);
+						await fs.writeFile(file, '');
+						expected.push(file);
+					}
+				}
+				const { search, updates } = setupSearch('png');
+				assert.ok(await search.tryWindows(process.cwd(), root));
+				assert.strictEqual(updates[0].hits.length, 1);
+				search.flush(true);
+				assert.deepStrictEqual(updates.flatMap(update => update.hits.map(hit => join(hit.parent, hit.name))).sort(), expected.sort());
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		});
+
 		test('Rust searches only the selected tree, preserving Unicode and skipping adjacent folders and junctions', async () => {
 			const temp = await fs.mkdtemp(join(tmpdir(), 'turbofile 搜索 & '));
 			const root = join(temp, 'one');

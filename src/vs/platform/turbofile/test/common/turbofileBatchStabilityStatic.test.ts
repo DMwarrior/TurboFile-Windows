@@ -42,7 +42,7 @@ suite('TurboFileBatchStabilityStatic', () => {
 		assert.ok(service.includes('const LOCAL_PARALLEL_TAR_CHUNK_COUNT = 12;'));
 	});
 
-	test('reuses the warm SSH client only for strictly bounded small local SCP transfers', () => {
+	test('reuses the warm SSH client only for bounded local SCP transfers up to 32 MiB', () => {
 		const service = fs.readFileSync(servicePath(), 'utf8').replace(/\r\n/g, '\n');
 		const scpUpload = methodBlock(service, 'private async runLocalScpUpload', 'private async runLocalScpDownload');
 		const scpDownload = methodBlock(service, 'private async runLocalScpDownload', 'private async tryWarmLocalScpUpload');
@@ -58,10 +58,10 @@ suite('TurboFileBatchStabilityStatic', () => {
 		const openRemote = methodBlock(service, 'private openRemoteCommandStream', 'private transformImageBuffer');
 
 		assert.deepStrictEqual({
-			strictFileThreshold: service.includes('const LOCAL_WARM_SCP_MAX_BYTES = 8 * 1024 * 1024;')
-				&& scpUpload.includes('localStat.size < LOCAL_WARM_SCP_MAX_BYTES')
+			strictFileThreshold: service.includes('const LOCAL_WARM_SCP_MAX_BYTES = 32 * 1024 * 1024;')
+				&& scpUpload.includes('localStat.size <= LOCAL_WARM_SCP_MAX_BYTES')
 				&& scpUpload.includes('tryWarmLocalScpUpload(request, localStat.size, onProgress)')
-				&& scpDownload.includes("sourceType === 'file' && bytes < LOCAL_WARM_SCP_MAX_BYTES")
+				&& scpDownload.includes("sourceType === 'file' && bytes <= LOCAL_WARM_SCP_MAX_BYTES")
 				&& scpDownload.includes('tryWarmLocalScpDownload(request, bytes, onProgress)'),
 			strictTarThreshold: service.includes('const LOCAL_WARM_TAR_MAX_BYTES = 16 * 1024 * 1024;')
 				&& candidate.includes('totalBytes >= LOCAL_WARM_TAR_MAX_BYTES'),
@@ -122,7 +122,7 @@ suite('TurboFileBatchStabilityStatic', () => {
 				&& openRemote.includes('channelOpenTimeoutMs = REMOTE_EXEC_CHANNEL_OPEN_TIMEOUT_MS'),
 			fixedScpSourceSnapshot: scpUploadProtocol.includes('end: totalBytes - 1')
 				&& scpUploadProtocol.includes('if (totalBytes > 0)')
-				&& scpUploadProtocol.includes('totalBytes >= maximumBytes')
+				&& scpUploadProtocol.includes('totalBytes > maximumBytes')
 				&& scpUploadProtocol.includes('if (transferredBytes !== totalBytes)')
 				&& scpUploadProtocol.indexOf('if (transferredBytes !== totalBytes)') < scpUploadProtocol.indexOf('Buffer.from([0])'),
 			boundedScpControlAndWrites: service.includes('const WARM_SCP_CONTROL_TIMEOUT_MS = 5 * 1000;')
@@ -338,7 +338,7 @@ suite('TurboFileBatchStabilityStatic', () => {
 				&& downloadProtocol.indexOf('await output?.close().catch(() => undefined);') < downloadProtocol.indexOf('await fsp.rm(tempPath, { force: true }).catch(() => undefined);'),
 			downloadProgressAndBoundsArePreserved: downloadProtocol.includes('this.markTransferDataStarted(progressId);')
 				&& downloadProtocol.includes('onProgress?.(transferredBytes);')
-				&& downloadProtocol.includes('header.size >= maximumBytes')
+				&& downloadProtocol.includes('header.size > maximumBytes')
 				&& downloadProtocol.includes('SCP download stalled without data progress.')
 				&& service.includes('constructor(stream: ISSHExecStream, onData?: () => void)')
 		}, {
@@ -576,9 +576,9 @@ suite('TurboFileBatchStabilityStatic', () => {
 		const growth = methodBlock(service, 'private beginTransferGrowthTiming', 'private normalizeGrowthProgressBytes');
 		const probe = growth.indexOf('const size = await probeSize();');
 		assert.deepStrictEqual({
-			boundedProbes: monitor.includes('mapLimit(items, 1,'),
+			boundedProbes: monitor.includes('probe ??= buildBatchTargetSizeProbe') && !monitor.includes('mapLimit('),
 			noCompletionSleep: !monitor.includes('await delay('),
-			awaitsOperation: monitor.includes('await operation();'),
+			awaitsOperation: monitor.includes('await operation(handleNativeProgress);'),
 			stopsObserver: monitor.includes('stop();'),
 			discardsLateSample: growth.indexOf('if (stopped)', probe) < growth.indexOf('onProgress?.(transferredBytes)', probe)
 		}, { boundedProbes: true, noCompletionSleep: true, awaitsOperation: true, stopsObserver: true, discardsLateSample: true });
@@ -592,7 +592,7 @@ suite('TurboFileBatchStabilityStatic', () => {
 			remoteDirectoryProbe: upload.includes('this.beginRemotePathGrowthTiming(')
 				&& upload.includes('onProgress, 1000, 500, reportActivity)'),
 			localDirectoryProbe: download.includes('getLocalPathSize(localPath)')
-				&& download.includes('onProgress, 1000, 500, 1000, reportActivity)'),
+				&& download.includes('onProgress, 1000, 500, 1000, reportActivity, true)'),
 			cleanup: [upload, download].every(block => block.includes('stopGrowthTiming();')),
 			keepsNativeScp: [upload, download].every(block => block.includes("this.runCancelableLocalCommand('scp.exe'"))
 		}, { remoteDirectoryProbe: true, localDirectoryProbe: true, cleanup: true, keepsNativeScp: true });

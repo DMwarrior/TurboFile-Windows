@@ -22,7 +22,15 @@ export function isTurboFileTransferProgressQuiet(lastProgressAt: number | undefi
 	return lastProgressAt !== undefined && now - lastProgressAt >= 5000;
 }
 
+/** Display-only estimates must never change transfer planning, verification or retries. */
+export interface ITurboFileProgressSize {
+	readonly size: number;
+	readonly tarBytes: number;
+}
+
 export interface ITurboFileProgressDisplaySample {
+	readonly progressSize?: ITurboFileProgressSize;
+	readonly strategy?: string;
 	readonly status: TurboFileTransferDisplayStatus;
 	readonly transferredBytes?: number;
 	readonly totalBytes?: number;
@@ -48,14 +56,19 @@ export function aggregateTurboFileTransferProgress(tasks: readonly ITurboFilePro
 	for (const task of tasks) {
 		const samples = task.activeTransferItemIndex !== undefined && task.transferItems?.length ? task.transferItems : [task];
 		for (const sample of samples) {
-			transferredBytes += Math.max(0, sample.transferredBytes ?? 0);
-			if (task.trackTotalBytes && sample.totalBytes !== undefined) {
-				totalBytes += Math.max(0, sample.totalBytes);
+			const estimate = task.progressSize && sample.progressSize;
+			const total = estimate?.size ?? (task.trackTotalBytes ? sample.totalBytes : undefined);
+			// Direct tar counts headers and padding. The relay counts payload bytes already.
+			const scale = estimate && sample.strategy?.startsWith('tar') && sample.strategy !== 'tar-relay' ? estimate.size / (estimate.tarBytes + 1024) : 1;
+			const bytes = Math.max(0, sample.transferredBytes ?? 0);
+			transferredBytes += estimate ? sample.status === 'success' ? estimate.size : Math.min(estimate.size, Math.floor(bytes * scale)) : bytes;
+			if (total !== undefined) {
+				totalBytes += Math.max(0, total);
 			} else {
 				totalKnown = false;
 			}
 			if (task.status === 'running' && sample.status === 'running' && !isTurboFileTransferProgressQuiet(sample.lastProgressAt ?? task.lastProgressAt, now)) {
-				speedBytesPerSecond += Math.max(0, sample.speedBytesPerSecond ?? 0);
+				speedBytesPerSecond += Math.max(0, sample.speedBytesPerSecond ?? 0) * scale;
 			}
 			const start = sample.transferStartedAt ?? task.transferStartedAt ?? sample.startedAt ?? task.startedAt;
 			if (start !== undefined) {
@@ -158,6 +171,7 @@ export interface ITurboFileTransferSizePolicy {
 	readonly totalBytes?: number;
 }
 
+/** Only a single ordinary file has an exact transport size. Composite sizes are display-only. */
 export function createTurboFileTransferSizePolicy(items: readonly ITurboFileTransferSizeItem[]): ITurboFileTransferSizePolicy {
 	if (items.length !== 1 || items[0].directory) {
 		return { trackTotalBytes: false };
@@ -219,7 +233,7 @@ export function chooseDisplayTransferSpeed(options: {
 	const sampledSpeed = Number.isFinite(options.sampledSpeedBytesPerSecond) && options.sampledSpeedBytesPerSecond > 0
 		? options.sampledSpeedBytesPerSecond
 		: 0;
-	// Every protocol uses byte-delta smoothing. A protocol's instantaneous rate must not
-	// bypass the same display policy used for tar and rsync.
-	return sampledSpeed;
+	// Use the protocol's measured rate while waiting for a second byte sample.
+	const reported = options.eventSpeedBytesPerSecond;
+	return sampledSpeed || (reported !== undefined && Number.isFinite(reported) && reported > 0 ? reported : 0);
 }

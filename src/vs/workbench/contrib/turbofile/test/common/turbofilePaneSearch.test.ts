@@ -60,6 +60,13 @@ suite('TurboFilePaneSearch', () => {
 		});
 	}
 
+	test('Rust prefers a later contiguous hit and accepts a full 1024-unit multi-term query', () => {
+		const search = new TurboFilePaneSearch(['a-b-c', 'a-b-abc', 'abc.zip', 'abc'].map(name => ({ name })));
+		assert.ok(search.accelerate(module));
+		assert.deepStrictEqual(search.find('abc'), [3, 2, 1, 0]);
+		assert.deepStrictEqual(search.find('a '.repeat(511) + 'ab'), [2, 3, 1, 0]);
+	});
+
 	test('multi-page results agree across engines including Unicode, long queries and memory growth', () => {
 		const items = Array.from({ length: 25001 }, (_, i) => ({ name: names[i % names.length] + i }));
 		const baseline = new TurboFilePaneSearch(items);

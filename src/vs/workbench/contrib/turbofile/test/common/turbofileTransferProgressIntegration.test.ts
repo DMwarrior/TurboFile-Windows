@@ -11,13 +11,17 @@ import * as ts from 'typescript';
 import { localize } from '../../../../../nls.js';
 import type { ITurboFileTransferProgressDialogData } from '../../browser/turbofileTransferProgressDialog.js';
 import { aggregateTurboFileTransferProgress, isTurboFileTransferProgressQuiet } from '../../common/turbofileTransferDisplay.js';
-import { getTurboFileTransferProgressView, TurboFileTransferSpeedHistory } from '../../common/turbofileTransferProgressView.js';
+import { getTurboFileTransferProgressView } from '../../common/turbofileTransferProgressView.js';
 
 interface IProgressTask {
 	id: number;
 	kind: 'transfer';
 	status: 'running' | 'success' | 'error' | 'canceled';
 	trackTotalBytes: boolean;
+	progressSize?: { size: number; tarBytes: number };
+	relayWireUpload?: { bytes: number; lastProgressAt: number; speedBytesPerSecond: number };
+	relayDownload?: { bytes: number; lastProgressAt: number; speedBytesPerSecond: number };
+	transferItems?: object[];
 	label: string;
 	detail: string;
 	strategy?: string;
@@ -41,9 +45,10 @@ interface IProgressTask {
 interface IProgressHarness {
 	tasks: IProgressTask[];
 	updates: ITurboFileTransferProgressDialogData[];
+	transferProgressDialog: { value: { update(data: ITurboFileTransferProgressDialogData): void } | undefined };
+	getLiveTransferAggregate(tasks: IProgressTask[]): unknown;
 	transferProgressTaskIds: number[];
 	transferProgressTasks: IProgressTask[] | undefined;
-	transferProgressHistory: TurboFileTransferSpeedHistory;
 	isEditorVisible: boolean;
 	opened: boolean[];
 	setting: boolean | undefined;
@@ -51,13 +56,15 @@ interface IProgressHarness {
 	shouldAutoOpenTransferProgress(): boolean;
 	toggleAutoOpenTransferProgress(): void;
 	refreshTransferProgressDialog(): void;
+	measureTransferSelection(task: IProgressTask, device: object, items: object[]): Promise<void>;
+	sshService: { calculatePathSize: () => Promise<object> };
 }
 
 /** Execute the editor's actual integration methods with inert presentation and no workbench services. */
 function createHarness(tasks: IProgressTask[], selectedIds = tasks.map(task => task.id)): IProgressHarness {
 	const editorPath = path.join(process.cwd(), 'src/vs/workbench/contrib/turbofile/browser/turbofileEditor.ts');
 	const source = ts.createSourceFile(editorPath, fs.readFileSync(editorPath, 'utf8'), ts.ScriptTarget.Latest, true);
-	const names = new Set(['refreshTransferProgressDialog', 'getLiveTransferAggregate', 'onTransferTaskStarted', 'shouldAutoOpenTransferProgress', 'toggleAutoOpenTransferProgress']);
+	const names = new Set(['measureTransferSelection', 'refreshTransferProgressDialog', 'getLiveTransferAggregate', 'onTransferTaskStarted', 'shouldAutoOpenTransferProgress', 'toggleAutoOpenTransferProgress']);
 	const methods: string[] = [];
 	const visit = (node: ts.Node): void => {
 		if (ts.isMethodDeclaration(node) && names.has(node.name.getText(source))) {
@@ -68,6 +75,8 @@ function createHarness(tasks: IProgressTask[], selectedIds = tasks.map(task => t
 	visit(source);
 	assert.strictEqual(methods.length, names.size);
 	const code = ts.transpileModule(`class Harness {
+		sshService = {};
+		toTransferEndpoint(device, path) { return { path }; }
 		tasks = [];
 		updates = [];
 		opened = [];
@@ -76,17 +85,15 @@ function createHarness(tasks: IProgressTask[], selectedIds = tasks.map(task => t
 		openTransferProgressDialog(focus) { this.opened.push(focus); }
 		transferProgressTaskIds = [];
 		transferProgressTasks = undefined;
-		transferProgressHistory = new TurboFileTransferSpeedHistory();
 		transferProgressDialog = { value: { update: data => this.updates.push(data) } };
 		isEditorVisible = true;
 		activePage = 'transfer';
-		container = { classList: { contains: () => false } };
 		formatSpeed(value) { return value + ' B/s'; }
 		getTransferProtocolLabel(strategy) { return strategy; }
 		${methods.join('\n')}
 	}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-	const Harness: new () => IProgressHarness = new Function('localize', 'formatSize', 'formatDuration', 'aggregateTurboFileTransferProgress', 'isTurboFileTransferProgressQuiet', 'getTurboFileTransferProgressView', 'TurboFileTransferSpeedHistory', 'TURBOFILE_AUTO_OPEN_TRANSFER_PROGRESS_STORAGE_KEY', 'StorageScope', 'StorageTarget', `${code}; return Harness;`)(
-		localize, (bytes: number) => `${bytes} B`, (elapsed: number) => `${elapsed} ms`, aggregateTurboFileTransferProgress, isTurboFileTransferProgressQuiet, getTurboFileTransferProgressView, TurboFileTransferSpeedHistory, 'turbofile.view.autoOpenTransferProgress', { PROFILE: 0 }, { USER: 0 }
+	const Harness: new () => IProgressHarness = new Function('generateUuid', 'localize', 'formatSize', 'formatDuration', 'aggregateTurboFileTransferProgress', 'isTurboFileTransferProgressQuiet', 'getTurboFileTransferProgressView', 'TURBOFILE_AUTO_OPEN_TRANSFER_PROGRESS_STORAGE_KEY', 'StorageScope', 'StorageTarget', `${code}; return Harness;`)(
+		() => 'size-probe', localize, (bytes: number) => `${bytes} B`, (elapsed: number) => `${elapsed} ms`, aggregateTurboFileTransferProgress, isTurboFileTransferProgressQuiet, getTurboFileTransferProgressView, 'turbofile.view.autoOpenTransferProgress', { PROFILE: 0 }, { USER: 0 }
 	);
 	const harness = new Harness();
 	harness.tasks = tasks;
@@ -109,7 +116,84 @@ function latest(harness: IProgressHarness): ITurboFileTransferProgressDialogData
 }
 
 suite('TurboFileTransferProgressIntegration', () => {
-	test('a new task immediately replaces the completed selection and its speed history', () => {
+	test('relay detail displays independent rates and counts tar payload only once', () => {
+		const now = Date.now();
+		const transfer = task(1, {
+			strategy: 'tar-relay', trackTotalBytes: false, progressSize: { size: 1000, tarBytes: 4096 },
+			lastProgressAt: now, relayDownload: { bytes: 860, lastProgressAt: now, speedBytesPerSecond: 120 }
+		});
+		const harness = createHarness([transfer]);
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.percentage, 62);
+		assert.strictEqual(latest(harness).metrics.remainingMs, 3800);
+		assert.match(latest(harness).detail, /86% 120 B\/s.*62% 100 B\/s/);
+	});
+
+	test('relay only uses percentages with a matching file size and never divides tunnel traffic by payload size', () => {
+		const now = Date.now();
+		const transfer = task(1, {
+			strategy: 'tar-relay', trackTotalBytes: false, lastProgressAt: now,
+			relayDownload: { bytes: 860, lastProgressAt: now, speedBytesPerSecond: 120 }
+		});
+		const harness = createHarness([transfer]);
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.percentage, undefined);
+		assert.strictEqual(latest(harness).metrics.remainingMs, undefined);
+		assert.match(latest(harness).detail, /860 B 120 B\/s.*620 B 100 B\/s/);
+		transfer.trackTotalBytes = true;
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.percentage, 62);
+		transfer.strategy = 'rsync-relay';
+		transfer.relayWireUpload = { bytes: 770, lastProgressAt: now, speedBytesPerSecond: 110 };
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.percentage, 62);
+		assert.match(latest(harness).detail, /860 B 120 B\/s.*770 B 110 B\/s/);
+	});
+
+	test('multi-file selection uses listed sizes without a probe and displays ETA', async () => {
+		const transfer = task(1, { trackTotalBytes: false, transferItems: [{}, {}], lastProgressAt: Date.now() });
+		const harness = createHarness([transfer]);
+		await harness.measureTransferSelection(transfer, {}, [{ rawSize: 400 }, { rawSize: 600 }]);
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.percentage, 62);
+		assert.strictEqual(latest(harness).metrics.remainingMs, 3800);
+	});
+
+	test('mixed selection switches to payload progress only after a complete background scan', async () => {
+		const transfer = task(1, { strategy: 'tar-upload', trackTotalBytes: false, transferItems: [{}, {}], lastProgressAt: Date.now(), transferredBytes: 2560, speedBytesPerSecond: 512 });
+		const harness = createHarness([transfer]);
+		const items = [{ rawSize: 512 }, { directory: true, path: '/source' }];
+		harness.sshService.calculatePathSize = async () => ({ ok: true, size: 1536, tarBytes: 3072 });
+		const pending = harness.measureTransferSelection(transfer, {}, items);
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.totalBytes, undefined);
+		await pending;
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.percentage, 50);
+		assert.strictEqual(latest(harness).metrics.transferredBytes, 1024);
+		assert.strictEqual(latest(harness).metrics.remainingMs, 5000);
+		transfer.status = 'success';
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.transferredBytes, 2048);
+		assert.strictEqual(latest(harness).metrics.percentage, 100);
+	});
+
+	test('failed and canceled scans never publish a partial selection total', async () => {
+		const transfer = task(1, { trackTotalBytes: false, transferItems: [{}, {}] });
+		const harness = createHarness([transfer]);
+		const items = [{ rawSize: 512 }, { directory: true, path: '/source' }];
+		harness.sshService.calculatePathSize = async () => ({ ok: false, size: 0 });
+		await harness.measureTransferSelection(transfer, {}, items);
+		assert.strictEqual(transfer.progressSize, undefined);
+		harness.sshService.calculatePathSize = async () => {
+			transfer.cancelRequested = true;
+			return { ok: true, size: 100, tarBytes: 1536 };
+		};
+		await harness.measureTransferSelection(transfer, {}, items);
+		assert.strictEqual(transfer.progressSize, undefined);
+	});
+
+	test('a new task immediately replaces the completed selection and resets the displayed speed', () => {
 		const clock = sinon.useFakeTimers({ now: 21000, toFake: ['Date'] });
 		try {
 			const previous = task(1, { status: 'success', endedAt: 20000 });
@@ -118,8 +202,8 @@ suite('TurboFileTransferProgressIntegration', () => {
 			const next = task(2, { label: '新的文件', startedAt: Date.now(), transferredBytes: 0, transferProgressBytes: 0, speedBytesPerSecond: 0 });
 			harness.tasks.unshift(next);
 			harness.onTransferTaskStarted();
-			assert.deepStrictEqual({ ids: harness.transferProgressTaskIds, name: latest(harness).name, bytes: latest(harness).metrics.transferredBytes, status: latest(harness).metrics.status, history: latest(harness).history }, {
-				ids: [2], name: '新的文件', bytes: 0, status: 'running', history: [{ elapsedMs: 0, speedBytesPerSecond: 0 }]
+			assert.deepStrictEqual({ ids: harness.transferProgressTaskIds, name: latest(harness).name, bytes: latest(harness).metrics.transferredBytes, status: latest(harness).metrics.status, speed: latest(harness).speed }, {
+				ids: [2], name: '新的文件', bytes: 0, status: 'running', speed: '0 B/s'
 			});
 		} finally {
 			clock.restore();
@@ -215,7 +299,7 @@ suite('TurboFileTransferProgressIntegration', () => {
 	test('Tar retains the measured archive count after success instead of substituting raw file bytes', () => {
 		const clock = sinon.useFakeTimers({ now: 20000 });
 		try {
-			for (const strategy of ['tar-upload', 'tar-download', 'tar-relay']) {
+			for (const strategy of ['tar-upload', 'tar-download']) {
 				const transfer = task(1, { strategy, transferredBytes: 123456, transferProgressBytes: 123456, totalBytes: 120000 });
 				const harness = createHarness([transfer]);
 				harness.refreshTransferProgressDialog();
@@ -236,7 +320,7 @@ suite('TurboFileTransferProgressIntegration', () => {
 		}
 	});
 
-	test('success displays payload average speed while preserving the measured archive counter and stopped graph', () => {
+	test('success displays payload average speed while preserving the measured archive counter', () => {
 		const clock = sinon.useFakeTimers({ now: 20000 });
 		try {
 			const transfer = task(1, { strategy: 'tar-upload', transferredBytes: 2000, transferProgressBytes: 2000, totalBytes: 1000, speedBytesPerSecond: 100 });
@@ -258,7 +342,6 @@ suite('TurboFileTransferProgressIntegration', () => {
 				currentRate: finished.metrics.speedBytesPerSecond,
 				elapsed: finished.metrics.elapsedMs,
 				time: finished.time,
-				history: finished.history,
 				cancelable: finished.cancelable
 			}, {
 				runningHeadline: '100 B/s',
@@ -268,7 +351,6 @@ suite('TurboFileTransferProgressIntegration', () => {
 				currentRate: 0,
 				elapsed: 20000,
 				time: '总耗时：20000 ms',
-				history: [{ elapsedMs: 19000, speedBytesPerSecond: 100 }, { elapsedMs: 20000, speedBytesPerSecond: 0 }],
 				cancelable: false
 			});
 		} finally {
@@ -276,7 +358,7 @@ suite('TurboFileTransferProgressIntegration', () => {
 		}
 	});
 
-	test('completed headline and total time use the canonical task accounting without extending the data-phase curve', () => {
+	test('completed headline and total time use the canonical task accounting', () => {
 		const clock = sinon.useFakeTimers({ now: 25000 });
 		try {
 			const transfer = task(1, {
@@ -288,8 +370,8 @@ suite('TurboFileTransferProgressIntegration', () => {
 			const harness = createHarness([transfer]);
 			harness.refreshTransferProgressDialog();
 			const finished = latest(harness);
-			assert.deepStrictEqual({ speed: finished.speed, time: finished.time, elapsed: finished.metrics.elapsedMs, currentRate: finished.metrics.speedBytesPerSecond, history: finished.history }, {
-				speed: '80 B/s', time: '总耗时：25000 ms', elapsed: 20000, currentRate: 0, history: [{ elapsedMs: 20000, speedBytesPerSecond: 0 }]
+			assert.deepStrictEqual({ speed: finished.speed, time: finished.time, elapsed: finished.metrics.elapsedMs, currentRate: finished.metrics.speedBytesPerSecond }, {
+				speed: '80 B/s', time: '总耗时：25000 ms', elapsed: 20000, currentRate: 0
 			});
 		} finally {
 			clock.restore();
@@ -304,8 +386,8 @@ suite('TurboFileTransferProgressIntegration', () => {
 			const harness = createHarness([first, second]);
 			harness.refreshTransferProgressDialog();
 			const finished = latest(harness);
-			assert.deepStrictEqual({ speed: finished.speed, currentRate: finished.metrics.speedBytesPerSecond, status: finished.metrics.status, elapsed: finished.metrics.elapsedMs, time: finished.time, history: finished.history }, {
-				speed: '75 B/s', currentRate: 0, status: 'success', elapsed: 20000, time: '总耗时：20000 ms', history: [{ elapsedMs: 20000, speedBytesPerSecond: 0 }]
+			assert.deepStrictEqual({ speed: finished.speed, currentRate: finished.metrics.speedBytesPerSecond, status: finished.metrics.status, elapsed: finished.metrics.elapsedMs, time: finished.time }, {
+				speed: '75 B/s', currentRate: 0, status: 'success', elapsed: 20000, time: '总耗时：20000 ms'
 			});
 		} finally {
 			clock.restore();
@@ -345,17 +427,21 @@ suite('TurboFileTransferProgressIntegration', () => {
 		}
 	});
 
-	test('a hidden editor samples bounded history without updating the retained dialog DOM', () => {
-		const clock = sinon.useFakeTimers({ now: 20000 });
-		try {
-			const harness = createHarness([task(1)]);
-			harness.isEditorVisible = false;
-			harness.refreshTransferProgressDialog();
-			assert.deepStrictEqual({ updates: harness.updates.length, history: harness.transferProgressHistory.read() }, {
-				updates: 0, history: [{ elapsedMs: 19000, speedBytesPerSecond: 100 }]
-			});
-		} finally {
-			clock.restore();
-		}
+	test('hidden and closed panels skip aggregation and resume from current counters when visible', () => {
+		const transfer = task(1);
+		const harness = createHarness([transfer]);
+		const aggregate = sinon.spy(harness, 'getLiveTransferAggregate');
+		harness.isEditorVisible = false;
+		harness.refreshTransferProgressDialog();
+		harness.isEditorVisible = true;
+		const dialog = harness.transferProgressDialog.value;
+		harness.transferProgressDialog.value = undefined;
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(aggregate.callCount, 0);
+		assert.strictEqual(harness.updates.length, 0);
+		transfer.transferredBytes = transfer.transferProgressBytes = 850;
+		harness.transferProgressDialog.value = dialog;
+		harness.refreshTransferProgressDialog();
+		assert.strictEqual(latest(harness).metrics.percentage, 85);
 	});
 });

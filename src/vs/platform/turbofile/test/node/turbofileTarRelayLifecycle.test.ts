@@ -6,7 +6,8 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { PassThrough } from 'stream';
+import { PassThrough, Transform } from 'stream';
+import { TurboFileTarPayloadCounter } from '../../node/turbofileTransferResources.js';
 import { pipeline } from 'stream/promises';
 import * as sinon from 'sinon';
 import * as ts from 'typescript';
@@ -149,7 +150,7 @@ function createServiceHarness(): IRelayHarness {
 	};
 	// Shell command builders are outside this lifecycle boundary; no returned command is executed.
 	const dependencies = {
-		PassThrough, pipeline, localize, TurboFileOperationWatchdog,
+		PassThrough, Transform, TurboFileTarPayloadCounter, pipeline, localize, TurboFileOperationWatchdog,
 		TurboFileTransferCanceledError: TransferCanceledError,
 		createRemoteBatchTarSourcePlan, isTurboFileBatchCommandSafe,
 		buildTarCreateFromDirectoryCommand: () => 'create archive',
@@ -224,7 +225,11 @@ suite('TurboFileTarRelayLifecycle', () => {
 			opens.source.resolve({ stream: sourceStream, close: sourceStream.commandClose.promise });
 			opens.target.resolve({ stream: targetStream, close: targetStream.commandClose.promise });
 			await clock.tickAsync(0);
-			sourceStream.end(Buffer.from('hello'));
+			const header = Buffer.alloc(512);
+			header.write('hello.txt');
+			header.write('00000000005', 124);
+			header[156] = 48;
+			sourceStream.end(Buffer.concat([header, Buffer.from('hello'), Buffer.alloc(507 + 1024)]));
 			await clock.tickAsync(0);
 			const settledAtEof = settled;
 			sourceStream.finishCommand();

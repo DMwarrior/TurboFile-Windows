@@ -95,6 +95,10 @@ interface ITestTask {
 	cancelRequested?: boolean;
 	progressId?: string;
 	trackTotalBytes?: boolean;
+	transferredBytes?: number;
+	remainingMs?: number;
+	speedBytesPerSecond?: number;
+	relayDownload?: { bytes: number; speedBytesPerSecond: number };
 }
 
 interface IEditorHarness {
@@ -315,6 +319,80 @@ suite('TurboFileTaskbarProgress', () => {
 		} finally {
 			clock.restore();
 		}
+	});
+
+	test('a first counter after a quiet period shows the measured rate immediately', () => {
+		const clock = sinon.useFakeTimers({ now: 1000 });
+		try {
+			const editor = createHarness();
+			const task = editor.beginTask('transfer', 'folder', 'same host', false);
+			task.progressId = 'after-silence';
+			task.trackTotalBytes = true;
+			const event: ITurboFileTransferProgressEvent = { progressId: task.progressId, strategy: 'remote-copy', phase: 'transfer', transferredBytes: 0, totalBytes: 24000 };
+			editor.updateTransferProgress(task, event);
+			clock.tick(6000);
+			editor.updateTransferProgress(task, { ...event, transferredBytes: 6000 });
+			assert.strictEqual(task.speedBytesPerSecond, 1000);
+			assert.strictEqual(task.remainingMs, 18000);
+		} finally {
+			clock.restore();
+		}
+	});
+
+	test('cached relay resets the clock, speed and byte counter on upload', () => {
+		const clock = sinon.useFakeTimers({ now: 1000 });
+		try {
+			const editor = createHarness();
+			const task = editor.beginTask('transfer', 'file', 'relay', false);
+			task.progressId = 'relay';
+			task.trackTotalBytes = true;
+			const event: ITurboFileTransferProgressEvent = { progressId: 'relay', strategy: 'scp-relay', phase: 'relay-download', transferredBytes: 0, totalBytes: 1000 };
+			editor.updateTransferProgress(task, event);
+			clock.tick(1000);
+			editor.updateTransferProgress(task, { ...event, transferredBytes: 1000 });
+			assert.strictEqual(task.speedBytesPerSecond, 1000);
+			editor.updateTransferProgress(task, { ...event, phase: 'relay-upload' });
+			assert.strictEqual(task.transferredBytes, 0);
+			assert.strictEqual(task.speedBytesPerSecond, 0);
+			assert.strictEqual(task.remainingMs, undefined);
+			clock.tick(1000);
+			editor.updateTransferProgress(task, { ...event, phase: 'relay-upload', transferredBytes: 200 });
+			assert.strictEqual(task.speedBytesPerSecond, 200);
+			assert.strictEqual(task.remainingMs, 4000);
+		} finally {
+			clock.restore();
+		}
+	});
+
+	test('streaming relay samples both links and computes ETA only from destination progress', () => {
+		const clock = sinon.useFakeTimers({ now: 1000 });
+		try {
+			const editor = createHarness();
+			const task = editor.beginTask('transfer', 'file', 'relay', false);
+			task.progressId = 'stream';
+			task.trackTotalBytes = true;
+			const event: ITurboFileTransferProgressEvent = { progressId: 'stream', strategy: 'sftp-relay', phase: 'relay-upload', transferredBytes: 0, totalBytes: 1000, relayDownloadedBytes: 0 };
+			editor.updateTransferProgress(task, event);
+			clock.tick(1000);
+			editor.updateTransferProgress(task, { ...event, transferredBytes: 250, relayDownloadedBytes: 550 });
+			assert.strictEqual(task.transferredBytes, 250);
+			assert.strictEqual(task.speedBytesPerSecond, 250);
+			assert.strictEqual(task.relayDownload?.speedBytesPerSecond, 550);
+			assert.strictEqual(task.remainingMs, 3000);
+			editor.updateTransferProgress(task, { ...event, relayDownloadedBytes: undefined, state: 'fallback', phase: 'prepare' });
+			assert.strictEqual(task.relayDownload, undefined);
+		} finally {
+			clock.restore();
+		}
+	});
+
+	test('rsync displays the first measured rate before two increasing byte samples arrive', () => {
+		const editor = createHarness();
+		editor.useTaskMetrics = true;
+		const task = editor.beginTask('transfer', '上传', 'Windows -> 57', false);
+		task.progressId = 'first-speed';
+		editor.updateTransferProgress(task, { progressId: task.progressId, phase: 'transfer', state: 'transferring', strategy: 'rsync-upload', transferredBytes: 1024, speedBytesPerSecond: 512, totalBytes: 4096, detail: 'Uploading' });
+		assert.strictEqual(readMetrics(editor).speed, '512 B/s');
 	});
 
 	test('explicit taskbar hiding remains a user preference independent of terminal state', () => {

@@ -77,10 +77,10 @@ suite('TurboFileMoveProgress', () => {
 		const builder = loadBatchMoveBuilder();
 		const command = builder('/target path', true);
 		assert.ok(command.includes('xargs -0 -r -n 128 bash -c'));
-		assert.ok(command.includes('tf_run_move mv -n -- "$@" "$0"'));
+		assert.ok(command.includes('TURBOFILE_MOVE_DELTA='));
 		assert.ok(command.includes('run_with_heartbeat mv -n -- "$@" "$0"'));
 		assert.ok(!command.includes('mv -f') && !command.includes('xargs -P'));
-		assert.ok(!builder('/target path').includes('tf_run_move'));
+		assert.ok(!builder('/target path').includes('TURBOFILE_MOVE_DELTA='));
 	});
 
 	test('metadata moves produce no byte rate and do not wait for observer sleep', function () {

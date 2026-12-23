@@ -11,6 +11,7 @@ import * as sinon from 'sinon';
 import * as ts from 'typescript';
 import { ITurboFileDirectoryListing, ITurboFileSshConnectionOptions } from '../../common/turbofile.js';
 import { TurboFileKeyedGeneration } from '../../common/turbofileKeyedGeneration.js';
+import { turboFileDirectoryPollDelay, TurboFileProgressScans } from '../../node/turbofileTransferResources.js';
 import { TurboFileOperationWatchdog } from '../../common/turbofileOperationWatchdog.js';
 import { getRemoteDirectoryReadRetryDelay, REMOTE_DIRECTORY_READ_MAX_ATTEMPTS, shouldRetryRemoteDirectoryRead } from '../../common/turbofileRemoteDirectoryRetry.js';
 
@@ -57,11 +58,12 @@ interface IServiceHarness {
 	sftpError?: Error;
 	openCalls: number;
 	statCalls: number;
+	remoteStat(sftp: TestSftp): Promise<{ size: number }>;
 	listRemoteDirectoryCore(options: ITurboFileSshConnectionOptions, path: string, refresh: boolean, namesOnly: boolean): Promise<ITurboFileDirectoryListing>;
 	createDirectorySftpSession(key: string, generation: number, config: object): Promise<ITestSession>;
 	touchDirectorySftpSession(key: string, generation: number): void;
 	disposeDirectorySftpSession(key: string, generation: number): void;
-	beginTransferGrowthTiming(progressId: string | undefined, probeSize: () => Promise<number>, baselineSize?: number, expectedBytes?: number, onProgress?: (bytes: number) => void, pollIntervalMs?: number, initialDelayMs?: number, initialPollIntervalMs?: number, onActivity?: () => void): () => void;
+	beginTransferGrowthTiming(progressId: string | undefined, probeSize: () => Promise<number>, baselineSize?: number, expectedBytes?: number, onProgress?: (bytes: number) => void, pollIntervalMs?: number, initialDelayMs?: number, initialPollIntervalMs?: number, onActivity?: () => void, recursive?: boolean): () => void;
 	beginRemoteFileGrowthTiming(progressId: string | undefined, connection: ITurboFileSshConnectionOptions, path: string, baselineSize?: number, expectedBytes?: number, onProgress?: (bytes: number) => void): () => void;
 }
 
@@ -82,7 +84,7 @@ function createServiceHarness(): IServiceHarness {
 	const methodNames = new Set([
 		'listRemoteDirectoryCore', 'getDirectorySftpSession', 'getReusableDirectorySftpSession',
 		'createDirectorySftpSession', 'touchDirectorySftpSession', 'disposeDirectorySftpSession', 'clearDirectorySftpIdleTimer',
-		'beginTransferGrowthTiming', 'normalizeGrowthProgressBytes', 'beginRemoteFileGrowthTiming'
+		'leaseDirectorySftpSession', 'beginTransferGrowthTiming', 'normalizeGrowthProgressBytes', 'beginRemoteFileGrowthTiming'
 	]);
 	const methods: string[] = [];
 	let abortDeclaration = '';
@@ -98,6 +100,7 @@ function createServiceHarness(): IServiceHarness {
 	visit(source);
 	assert.deepStrictEqual({ methods: methods.length, abortDeclaration: !!abortDeclaration }, { methods: methodNames.size, abortDeclaration: true });
 	const code = ts.transpileModule(`
+		const isRemotePathMissingError = error => error.code === 2;
 		const sshClientAbortPromises = new WeakMap();
 		const sshOwnedProcessAbortGuards = new WeakMap();
 		${abortDeclaration}
@@ -135,11 +138,76 @@ function createServiceHarness(): IServiceHarness {
 	const Harness: new () => IServiceHarness = new Function(
 		'TurboFileKeyedGeneration', 'TestClient', 'TestSftp', 'getRemoteDirectoryReadRetryDelay', 'shouldRetryRemoteDirectoryRead',
 		'REMOTE_DIRECTORY_READ_MAX_ATTEMPTS', 'REMOTE_DIRECTORY_SFTP_IDLE_MS', 'TRANSFER_PROGRESS_EVENT_INTERVAL_MS',
-		'TRANSFER_INITIAL_GROWTH_POLL_INTERVAL_MS', 'delay', `${code}; return Harness;`
+		'TRANSFER_INITIAL_GROWTH_POLL_INTERVAL_MS', 'availableParallelism', 'freemem', 'turboFileDirectoryPollDelay', 'delay', `${code}; return Harness;`
 	)(TurboFileKeyedGeneration, TestClient, TestSftp, getRemoteDirectoryReadRetryDelay, shouldRetryRemoteDirectoryRead,
-		REMOTE_DIRECTORY_READ_MAX_ATTEMPTS, 300000, 50, 50, (ms: number) => new Promise(resolve => setTimeout(resolve, ms)));
+		REMOTE_DIRECTORY_READ_MAX_ATTEMPTS, 300000, 50, 50, () => 8, () => 8 * 1024 ** 3, turboFileDirectoryPollDelay, (ms: number) => new Promise(resolve => setTimeout(resolve, ms)));
 	return new Harness();
 }
+
+suite('TurboFileProgressScans', () => {
+	const totals = { size: 123, tarBytes: 1536 };
+
+	test('reuses only the matching transfer plan and releases totals on completion', async () => {
+		const scans = new TurboFileProgressScans();
+		const signal = new AbortController().signal;
+		let count = 0;
+		const scan = async () => { count++; return totals; };
+		const plan = deferred<{ totalBytes: number; tarBytes: number }>();
+		scans.observe('one', '/src', plan.promise);
+		const pending = scans.measure('one', '/src', 'local', signal, scan);
+		plan.resolve({ totalBytes: 123, tarBytes: 1536 });
+		assert.deepStrictEqual(await pending, totals);
+		assert.deepStrictEqual(await scans.measure('one', '/src', 'local', signal, scan), totals);
+		assert.strictEqual(count, 0);
+		await scans.measure('two', '/src', 'local', signal, scan);
+		await scans.measure('one', '/other', 'local', signal, scan);
+		scans.finish('one');
+		await scans.measure('one', '/src', 'local', signal, scan);
+		assert.strictEqual(count, 3);
+	});
+
+	test('canceling a waiter does not stop its transfer plan, and a failed plan permits a probe', async () => {
+		const scans = new TurboFileProgressScans();
+		const controller = new AbortController();
+		const plan = deferred<{ totalBytes: number; tarBytes: number }>();
+		scans.observe('one', '/src', plan.promise);
+		const pending = scans.measure('one', '/src', 'local', controller.signal, async () => assert.fail());
+		controller.abort();
+		await assert.rejects(pending, { name: 'AbortError' });
+		plan.reject(new Error('plan failed'));
+		assert.deepStrictEqual(await scans.measure('one', '/src', 'local', new AbortController().signal, async () => totals), totals);
+	});
+
+	test('serializes each device, adjusts capacity and discards canceled work', async () => {
+		let limit: 1 | 2 = 1;
+		const scans = new TurboFileProgressScans(() => limit);
+		const signal = new AbortController().signal;
+		const canceled = new AbortController();
+		const gate = deferred<typeof totals>();
+		const started: string[] = [];
+		const submit = (device: string, name: string, token = signal) => scans.measure('task', name, device, token, async () => {
+			started.push(name);
+			return gate.promise;
+		});
+		const first = submit('local', 'first');
+		const second = submit('local', 'second');
+		const queued = submit('remote', 'canceled', canceled.signal);
+		await Promise.resolve();
+		assert.deepStrictEqual(started, ['first']);
+		canceled.abort();
+		await assert.rejects(queued, { name: 'AbortError' });
+		limit = 2;
+		const remote = submit('remote', 'other');
+		await Promise.resolve();
+		assert.deepStrictEqual(started, ['first', 'other']);
+		scans.observe('task', 'second', Promise.resolve({ totalBytes: 123, tarBytes: 1536 }));
+		gate.resolve(totals);
+		assert.deepStrictEqual(await Promise.all([first, second, remote]), [totals, totals, totals]);
+		assert.deepStrictEqual(started, ['first', 'other']);
+		await assert.rejects(scans.measure('task', 'fail', 'local', signal, async () => { throw new Error('probe failed'); }), /probe failed/);
+		assert.deepStrictEqual(await submit('local', 'retry'), totals);
+	});
+});
 
 suite('TurboFileDirectorySessionRecovery', () => {
 	const connection: ITurboFileSshConnectionOptions = { host: 'fixture', port: 22, username: 'fixture' };
@@ -269,6 +337,26 @@ suite('TurboFileDirectorySessionRecovery', () => {
 		});
 	});
 
+	test('recursive progress probes leave idle time after a slow walk and resume without overlap', async () => {
+		const service = harness();
+		const times: number[] = [];
+		const stop = service.beginTransferGrowthTiming('recursive', async () => {
+			times.push(Date.now());
+			await new Promise<void>(resolve => setTimeout(resolve, 300));
+			return times.length;
+		}, 0, 0, () => { }, 1000, 0, 1000, undefined, true);
+		try {
+			await clock.tickAsync(2399);
+			assert.strictEqual(times.length, 2);
+			assert.strictEqual(times[1] - times[0], 2100);
+			assert.strictEqual(turboFileDirectoryPollDelay(300, 1000, true), 2500);
+		} finally {
+			stop();
+			await clock.tickAsync(3000);
+		}
+		assert.strictEqual(times.length, 2);
+	});
+
 	test('growth without a UI progress ID keeps the internal stall watchdog alive', async () => {
 		const service = harness();
 		const transfer = deferred<void>();
@@ -292,6 +380,30 @@ suite('TurboFileDirectorySessionRecovery', () => {
 			watchdog.fail(new Error('Fixture cleanup'));
 			await pending.catch(() => undefined);
 		}
+	});
+
+	test('SCP progress holds a lease and recovers from a broken probe without closing the browser session', async () => {
+		const service = harness();
+		const generation = service.directorySftpSessionGenerations.next('ssh');
+		const shared = await service.createDirectorySftpSession('ssh', generation, {});
+		service.directorySftpSessions.set('ssh', Promise.resolve(shared));
+		const progress: number[] = [];
+		service.remoteStat = async sftp => {
+			if (++service.statCalls === 1) { throw Object.assign(new Error('missing'), { code: 2 }); }
+			if (service.statCalls === 2) { return { size: 100 }; }
+			if (sftp === shared.sftp) { throw new Error('Channel closed'); }
+			return { size: 200 };
+		};
+		const stop = service.beginRemoteFileGrowthTiming('probe', connection, '/file', 0, 500, bytes => progress.push(bytes));
+		await clock.tickAsync(50);
+		service.disposeDirectorySftpSession('ssh', generation);
+		assert.strictEqual(shared.closed, false);
+		await clock.tickAsync(100);
+		stop();
+		await clock.tickAsync(50);
+		assert.deepStrictEqual(progress, [100, 200]);
+		assert.strictEqual(shared.client.ended, false);
+		assert.strictEqual(service.clients[1].ended, true);
 	});
 
 	test('every failed private SFTP monitor attempt releases its SSH connection before retry', async () => {

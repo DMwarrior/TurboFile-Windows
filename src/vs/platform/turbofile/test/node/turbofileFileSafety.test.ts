@@ -11,6 +11,8 @@ import { createRequire } from 'module';
 import * as ts from 'typescript';
 import { localize } from '../../../../nls.js';
 import { captureTurboFileLocalMoveSnapshots } from '../../node/turbofileMoveSafety.js';
+import { copyTurboFileLocalFile, relayTurboFileChunks, turboFileSftpWindow, turboFileTarListBlocks, TurboFileTarPayloadCounter } from '../../node/turbofileTransferResources.js';
+import { createTarNullListBuffer } from '../../common/turbofileBatchTarPlan.js';
 import { withTurboFileTimeout } from '../../common/turbofileTimeout.js';
 
 interface IReceipt {
@@ -118,10 +120,10 @@ function createHarness(localFs: typeof fs.promises = fs.promises, useRealRaw = f
 		async fastPutWithFallback() { this.activeFileTasks++; this.peakFileTasks = Math.max(this.peakFileTasks, this.activeFileTasks); await new Promise(resolve => setImmediate(resolve)); this.activeFileTasks--; }
 		${methods.join('\n')}
 	}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-	const Harness: new () => IHarness = new Function('fsp', 'randomUUID', 'join', 'dirname', 'joinRemotePath', 'getRemoteParentPath', 'localize', 'formatTransferError', 'SFTP_REQUEST_TIMEOUT_MS', 'platform', 'looksLikeWindowsPath', 'ensureLocalParentDirectory', 'isCrossDeviceMoveError', 'isRemotePathMissingError', 'SFTP_RELAY_CHUNK_SIZE', 'SFTP_RELAY_CONCURRENCY', 'mapLimit', 'captureTurboFileLocalMoveSnapshots', 'withTurboFileTimeout', 'REMOTE_FILE_TRANSFER_INACTIVITY_TIMEOUT_MS', 'REMOTE_DIRECT_READ_CHUNK_BYTES', `${code}; return Harness;`)(
+	const Harness: new () => IHarness = new Function('fsp', 'randomUUID', 'join', 'dirname', 'joinRemotePath', 'getRemoteParentPath', 'localize', 'formatTransferError', 'SFTP_REQUEST_TIMEOUT_MS', 'platform', 'looksLikeWindowsPath', 'ensureLocalParentDirectory', 'isCrossDeviceMoveError', 'isRemotePathMissingError', 'SFTP_RELAY_CHUNK_SIZE', 'SFTP_RELAY_CONCURRENCY', 'relayTurboFileChunks', 'turboFileSftpWindow', 'captureTurboFileLocalMoveSnapshots', 'withTurboFileTimeout', 'REMOTE_FILE_TRANSFER_INACTIVITY_TIMEOUT_MS', 'REMOTE_DIRECT_READ_CHUNK_BYTES', `${code}; return Harness;`)(
 		localFs, randomUUID, path.join, path.dirname, path.posix.join, path.posix.dirname, localize, (error: Error) => error.message, 30000,
 		() => 'win32', () => true, async () => { }, (error: NodeJS.ErrnoException) => error.code === 'EXDEV', (error: { code: number }) => error.code === 2,
-		4, 2, async (items: readonly number[], _limit: number, work: (item: number) => Promise<void>) => Promise.all(items.map(work)), captureTurboFileLocalMoveSnapshots, withTurboFileTimeout, 120000, 16
+		4, 2, relayTurboFileChunks, turboFileSftpWindow, captureTurboFileLocalMoveSnapshots, withTurboFileTimeout, 120000, 16
 	);
 	return new Harness();
 }
@@ -137,6 +139,30 @@ suite('TurboFileFileSafety', () => {
 	});
 	teardown(async () => {
 		await fs.promises.rm(root, { recursive: true, force: true });
+	});
+
+	test('relay tar meter counts file payload across fragmented headers, metadata and padding', () => {
+		const entry = (kind: string, length: number) => {
+			const header = Buffer.alloc(512);
+			header.write(length.toString(8).padStart(11, '0'), 124);
+			header.write(kind, 156);
+			return Buffer.concat([header, Buffer.alloc(Math.ceil(length / 512) * 512, 42)]);
+		};
+		const stream = Buffer.concat([entry('5', 0), entry('L', 300), entry('0', 513), entry('x', 100), entry('0', 3), Buffer.alloc(1024)]);
+		for (const step of [1, 211, 512, 65536]) {
+			const counter = new TurboFileTarPayloadCounter();
+			for (let i = 0; i < stream.length; i += step) {
+				counter.accept(stream.subarray(i, i + step));
+			}
+			assert.strictEqual(counter.bytes, 516);
+		}
+		const large = Buffer.alloc(512);
+		large[124] = 128;
+		large.writeBigUInt64BE(2n ** 34n, 128);
+		const meter = new TurboFileTarPayloadCounter();
+		meter.accept(large);
+		meter.accept(Buffer.alloc(1500));
+		assert.strictEqual(meter.bytes, 1500);
 	});
 
 	test('failed and canceled uploads preserve the old target and remove only their own temporary file', async () => {
@@ -184,6 +210,88 @@ suite('TurboFileFileSafety', () => {
 		service.rawFailure = new Error('Connection lost');
 		await assert.rejects(service.fastGet({}, '/source', target), /Connection lost/);
 		assert.deepStrictEqual({ content: await fs.promises.readFile(target, 'utf8'), files: await fs.promises.readdir(root) }, { content: 'old content', files: ['target'] });
+	});
+
+	test('local copy preserves short tails, empty files and exact progress with stale size hints', async () => {
+		const source = path.join(root, 'source');
+		const target = path.join(root, 'target');
+		for (const size of [3 * 1024 * 1024 + 13, 8193, 0]) {
+			const data = Buffer.alloc(size);
+			for (let i = 0; i < size; i += 4096) {
+				data[i] = i / 4096 % 251;
+			}
+			await fs.promises.writeFile(source, data);
+			let progress = 0;
+			await copyTurboFileLocalFile(source, target, size > 8193 ? size : 1, () => {}, delta => progress += delta);
+			assert.strictEqual(progress, size);
+			assert.deepStrictEqual(await fs.promises.readFile(target), data);
+		}
+	});
+
+	test('canceled local copy drains the current write and does not write its read-ahead buffer', async () => {
+		const source = path.join(root, 'source');
+		const target = path.join(root, 'target');
+		const size = 3 * 1024 * 1024;
+		await fs.promises.writeFile(source, Buffer.alloc(size));
+		let canceled = false;
+		await assert.rejects(copyTurboFileLocalFile(source, target, size, () => {
+			if (canceled) { throw new Error('canceled'); }
+		}, () => canceled = true), /canceled/);
+		assert.strictEqual((await fs.promises.stat(target)).size, 1024 * 1024);
+		await fs.promises.unlink(target);
+	});
+
+	test('bounded tar lists preserve round-robin order and NUL delimiters across blocks', async () => {
+		const names = Array.from({ length: 8201 }, (_, i) => '目录/📁 file ' + i);
+		for (let slot = 0; slot < 3; slot++) {
+			const file = path.join(root, slot + '.lst');
+			let count = 0;
+			await fs.promises.writeFile(file, turboFileTarListBlocks(names, slot, 3, async block => {
+				assert.ok(block.length <= 2048);
+				count++;
+				return createTarNullListBuffer(block);
+			}));
+			assert.ok(count >= 2);
+			assert.deepStrictEqual(await fs.promises.readFile(file), Buffer.from(createTarNullListBuffer(names.filter((_, i) => i % 3 === slot))));
+		}
+	});
+
+	test('limits SFTP requests under pressure without lowering the healthy ceiling', () => {
+		const mib = 1024 ** 2;
+		assert.strictEqual(turboFileSftpWindow(64, 16, 512 * mib), 2);
+		assert.strictEqual(turboFileSftpWindow(64, 2, 16384 * mib), 16);
+		assert.strictEqual(turboFileSftpWindow(32, 8, 2048 * mib), 8);
+		assert.strictEqual(turboFileSftpWindow(64, 8, 8192 * mib), 64);
+	});
+
+	test('relay reuses buffers only after acknowledgement and includes the short tail in progress', async () => {
+		const source = Buffer.from(Array.from({ length: 1027 }, (_, i) => i % 251));
+		const target = Buffer.alloc(source.length);
+		const buffers = new Set<Buffer>();
+		let progress = 0;
+		await relayTurboFileChunks(source.length, Buffer.from(source.subarray(0, 16)), 3,
+			async (buffer, length, position) => { source.copy(buffer, 0, position, position + length); },
+			async (buffer, length, position) => {
+				buffers.add(buffer);
+				await new Promise(resolve => setImmediate(resolve));
+				buffer.copy(target, position, 0, length);
+				progress += length;
+			});
+		assert.strictEqual(buffers.size, 3);
+		assert.strictEqual(progress, source.length);
+		assert.deepStrictEqual(target, source);
+	});
+
+	test('relay aborts a huge logical file without allocating per chunk and drains pending reads', async () => {
+		let drained = false;
+		let reads = 0;
+		await assert.rejects(relayTurboFileChunks(2 ** 44, Buffer.alloc(16), 2, async () => {
+			reads++;
+			await new Promise(resolve => setImmediate(resolve));
+			drained = true;
+		}, async () => { throw new Error('write failed'); }), /write failed/);
+		assert.strictEqual(reads, 1);
+		assert.ok(drained);
 	});
 
 	test('parallel SFTP relay keeps the old target on write failure and commits a successful retry', async () => {

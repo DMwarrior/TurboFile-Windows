@@ -653,7 +653,14 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.title
 	background: var(--vscode-button-hoverBackground);
 }
 
-.turbofile-device-page-grid,
+.turbofile-device-page-grid {
+	--device-gap: 12px;
+	--device-card-min: max(210px, 16.5em, (100% - 9 * var(--device-gap)) / 10);
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--device-card-min)), 1fr));
+	gap: var(--device-gap);
+}
+
 .turbofile-task-summary-grid {
 	display: grid;
 	grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -676,6 +683,9 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.title
 .turbofile-device-page-card {
 	position: relative;
 	min-height: 176px;
+	grid-template-columns: minmax(0, 1fr);
+	padding: 12px;
+	gap: 10px;
 	align-content: start;
 	border-radius: 10px;
 	background:
@@ -730,15 +740,22 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.title
 }
 
 .turbofile-device-page-card .turbofile-page-card-title {
-	min-height: 40px;
+	display: grid;
+	grid-template-columns: 32px minmax(0, 1fr);
+	gap: 2px 8px;
 	font-size: calc(var(--turbofile-ui-font-size, 14px) + 1px);
-	flex-wrap: wrap;
+}
+
+.turbofile-device-page-name {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .turbofile-device-page-card .turbofile-page-card-title .turbofile-device-page-icon {
-	flex: 0 0 36px;
-	width: 36px;
-	height: 36px;
+	grid-row: span 2;
+	width: 32px;
+	height: 32px;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -747,13 +764,11 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.title
 }
 
 .turbofile-device-page-card .turbofile-page-card-actions {
-	margin-top: 6px;
+	margin-top: 2px;
+	gap: 6px;
 }
 
 .turbofile-device-card-status {
-	flex-basis: 100%;
-	margin-left: 48px;
-	margin-top: -14px;
 	display: inline-flex;
 	align-items: center;
 	gap: 5px;
@@ -788,6 +803,11 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.title
 }
 
 .turbofile-device-page-card .turbofile-page-button {
+	flex: 1;
+	justify-content: center;
+	gap: 4px;
+	padding: 0 4px;
+	white-space: nowrap;
 	border: 0;
 	border-radius: 6px;
 	background: color-mix(in srgb, var(--vscode-button-secondaryBackground) 88%, transparent);
@@ -800,6 +820,7 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.title
 
 .turbofile-device-test-result {
 	min-height: 24px;
+	overflow-wrap: anywhere;
 	display: flex;
 	align-items: center;
 	padding: 5px 8px;
@@ -953,13 +974,13 @@ body.turbofile-shell.turbofile-main-editor-visible .monaco-workbench .part.title
 
 .turbofile-device-page-meta {
 	display: grid;
-	gap: 8px;
+	gap: 6px;
 }
 
 .turbofile-info-line {
 	display: grid;
-	grid-template-columns: 72px minmax(0, 1fr);
-	gap: 10px;
+	grid-template-columns: 4em minmax(0, 1fr);
+	gap: 8px;
 	align-items: center;
 	color: var(--vscode-descriptionForeground);
 }
@@ -2983,9 +3004,6 @@ body.hc-black .turbofile-live-transfer-panel {
 
 .turbofile-transfer-progress-panel {
 	--turbofile-progress-accent: #3b8eea;
-	--turbofile-progress-fill: rgba(59, 142, 234, 0.12);
-	--turbofile-progress-label: #9ca3af;
-	--turbofile-progress-grid: color-mix(in srgb, var(--tf-text) 20%, transparent);
 	--turbofile-progress-track: color-mix(in srgb, var(--tf-text) 22%, transparent);
 	width: 100%;
 	max-height: min(360px, 100%);
@@ -3010,9 +3028,6 @@ body.hc-black .turbofile-live-transfer-panel {
 
 .is-turbofile-light .turbofile-transfer-progress-panel {
 	--turbofile-progress-accent: var(--tf-brand-blue);
-	--turbofile-progress-fill: color-mix(in srgb, var(--tf-brand-blue) 8%, transparent);
-	--turbofile-progress-label: var(--tf-text-muted);
-	--turbofile-progress-grid: var(--tf-border-strong);
 	--turbofile-progress-track: var(--tf-border);
 	box-shadow: none;
 }
@@ -3071,23 +3086,23 @@ body.hc-black .turbofile-live-transfer-panel {
 	display: grid;
 	grid-template-columns: 220px minmax(0, 1fr);
 	grid-template-areas:
-		"hero graph"
 		"hero track"
 		"hero stats"
 		"details details";
-	gap: 8px 20px;
-	padding: 12px 20px;
+	gap: 10px 20px;
+	padding: 14px 20px 12px;
 	overflow: auto;
 	overscroll-behavior: contain;
 }
 
 .turbofile-transfer-progress-hero {
 	grid-area: hero;
-	display: flex;
-	flex-direction: column;
-	align-items: flex-start;
-	justify-content: center;
-	gap: 6px;
+	display: grid;
+	grid-template-columns: 1fr auto;
+	grid-template-areas: "speed-label status" "speed speed";
+	align-content: center;
+	align-items: baseline;
+	gap: 4px 8px;
 	min-width: 0;
 	padding-right: 20px;
 	border-right: 1px solid var(--tf-border);
@@ -3095,6 +3110,7 @@ body.hc-black .turbofile-live-transfer-panel {
 }
 
 .turbofile-transfer-progress-speed-label {
+	grid-area: speed-label;
 	color: var(--tf-text-muted);
 	font-size: 12px;
 	font-weight: 500;
@@ -3102,6 +3118,7 @@ body.hc-black .turbofile-live-transfer-panel {
 }
 
 .turbofile-transfer-progress-speed {
+	grid-area: speed;
 	font-size: 36px;
 	font-weight: 600;
 	letter-spacing: -0.5px;
@@ -3109,64 +3126,31 @@ body.hc-black .turbofile-live-transfer-panel {
 }
 
 .turbofile-transfer-progress-status {
+	grid-area: status;
 	min-width: 0;
-	font-size: 24px;
+	font-size: 14px;
 	font-weight: 600;
-	text-align: left;
 	white-space: nowrap;
-}
-
-.turbofile-transfer-progress-status.is-indeterminate,
-.turbofile-transfer-progress-status.is-settling {
-	font-size: 24px;
 }
 
 .turbofile-transfer-progress-status.is-error {
 	color: var(--tf-danger);
 }
 
-.turbofile-transfer-progress-graph {
-	grid-area: graph;
-	position: relative;
-	height: 104px;
-	min-width: 0;
-	contain: layout paint;
-}
-
-.turbofile-transfer-progress-graph-canvas {
-	display: block;
-	width: 100%;
-	height: 100%;
-}
-
-.turbofile-transfer-progress-graph-label {
-	color: var(--tf-text-muted);
-	font-size: 12px;
-	font-variant-numeric: tabular-nums;
-}
-
 .turbofile-transfer-progress-track {
 	grid-area: track;
 	position: relative;
-	height: 16px;
-	margin-top: 16px;
+	align-self: end;
+	height: 18px;
+	margin-top: 26px;
 	border-radius: 999px;
-	isolation: isolate;
-	contain: layout style;
-}
-
-.turbofile-transfer-progress-track::before {
-	content: '';
-	position: absolute;
-	inset: 2px 0;
-	border-radius: inherit;
 	background: var(--turbofile-progress-track);
+	contain: layout style;
 }
 
 .turbofile-transfer-progress-fill {
 	position: relative;
-	top: 2px;
-	height: 12px;
+	height: 100%;
 	max-width: 100%;
 	border-radius: inherit;
 	background: linear-gradient(100deg, #347ded 0%, #3782ee 45%, #3985f1 100%);
@@ -3176,15 +3160,15 @@ body.hc-black .turbofile-live-transfer-panel {
 
 .turbofile-transfer-progress-percentage {
 	position: absolute;
-	bottom: calc(100% + 3px);
+	bottom: calc(100% + 6px);
 	/* Follow the animated fill, staying inside the track even at 0% and 100%. */
-	left: max(0px, calc(100% - 4ch));
-	width: 4ch;
-	color: var(--tf-text);
-	font-size: 14px;
-	font-weight: 600;
-	line-height: 18px;
+	left: max(0px, calc(100% - 4.5ch));
+	width: 4.5ch;
 	text-align: right;
+	color: var(--tf-text);
+	font-size: 16px;
+	font-weight: 600;
+	line-height: 20px;
 	white-space: nowrap;
 	pointer-events: none;
 }
@@ -3287,13 +3271,12 @@ body.hc-black .turbofile-live-transfer-panel {
 @media (max-width: 760px) {
 	.turbofile-transfer-progress-body {
 		grid-template-columns: minmax(0, 1fr);
-		grid-template-areas: "hero" "graph" "track" "stats" "details";
+		grid-template-areas: "hero" "track" "stats" "details";
 		gap: 8px;
 		padding: 10px 16px;
 	}
 
 	.turbofile-transfer-progress-hero {
-		display: grid;
 		grid-template-columns: minmax(0, 1fr) auto;
 		grid-template-areas: "speed-label status" "speed status";
 		align-items: center;
@@ -3302,24 +3285,12 @@ body.hc-black .turbofile-live-transfer-panel {
 		border-right: 0;
 	}
 
-	.turbofile-transfer-progress-speed-label {
-		grid-area: speed-label;
-	}
-
 	.turbofile-transfer-progress-speed {
-		grid-area: speed;
 		font-size: 32px;
 	}
 
 	.turbofile-transfer-progress-status {
-		grid-area: status;
-		font-size: 24px;
-		text-align: right;
-	}
-
-	.turbofile-transfer-progress-status.is-indeterminate,
-	.turbofile-transfer-progress-status.is-settling {
-		font-size: 21px;
+		font-size: 18px;
 	}
 
 	.turbofile-transfer-progress-details {
@@ -3333,10 +3304,6 @@ body.hc-black .turbofile-live-transfer-panel {
 		row-gap: 6px;
 		padding-top: 8px;
 		padding-bottom: 8px;
-	}
-
-	.turbofile-transfer-progress-graph {
-		height: 84px;
 	}
 }
 
@@ -5705,12 +5672,8 @@ body.turbofile-shell .turbofile-theme-toggle {
 }
 
 .vs .turbofile-file-row.is-selected {
-	background: #04395e;
-	color: #ffffff;
-
-	& .turbofile-file-meta {
-		color: #b1bcc5;
-	}
+	background: #e5f3ff;
+	color: #1a1a1a;
 }
 
 .vs .turbofile-sync-row.is-reversed {
@@ -6598,7 +6561,6 @@ body.turbofile-shell .turbofile-theme-toggle {
 }
 
 .turbofile-image-preview-action,
-.turbofile-image-preview-zoom-controls .turbofile-image-preview-action,
 .turbofile-image-preview-zoom-value {
 	width: 32px;
 	height: 32px;
@@ -6608,32 +6570,37 @@ body.turbofile-shell .turbofile-theme-toggle {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	background: var(--tf-preview-control-bg);
 	color: var(--tf-preview-control-text);
-	box-shadow: var(--tf-preview-elevated-shadow);
 	cursor: pointer;
+}
+
+.turbofile-image-preview-toolbar .turbofile-image-preview-action {
+	background: transparent;
+	box-shadow: none;
+	transition: color 160ms ease;
+}
+
+.turbofile-image-preview-toolbar .codicon {
+	color: inherit;
+	text-shadow:
+		0 0 1px var(--tf-preview-backdrop-bg),
+		0 0 2px var(--tf-preview-backdrop-bg),
+		0 0 2px var(--tf-preview-backdrop-bg);
+}
+
+.turbofile-image-preview-toolbar .turbofile-image-preview-action:is(:hover, .is-active) {
+	color: var(--tf-brand-blue);
+}
+
+.turbofile-image-preview-zoom-controls .turbofile-image-preview-action,
+.turbofile-image-preview-zoom-value {
+	background: var(--tf-preview-control-bg);
+	box-shadow: var(--tf-preview-elevated-shadow);
 	transition: background 160ms ease, opacity 160ms ease, transform 160ms ease;
 }
 
-.turbofile-image-preview-action:hover,
 .turbofile-image-preview-zoom-controls .turbofile-image-preview-action:hover {
 	background: var(--tf-preview-control-hover);
-}
-
-.turbofile-image-preview-action.is-active {
-	color: #d6ebff;
-	background: #30455c;
-	box-shadow: inset 0 0 0 1px rgb(153 201 255 / 36%), 0 3px 10px rgb(6 20 39 / 22%);
-}
-
-.turbofile-workbench.is-turbofile-light .turbofile-image-preview-action.is-active {
-	color: #28537f;
-	background: #deedfb;
-	box-shadow: inset 0 0 0 1px rgb(62 118 172 / 30%), 0 3px 10px rgb(44 85 124 / 14%);
-}
-
-.turbofile-image-preview-action.is-active .codicon {
-	color: inherit;
 }
 
 .turbofile-image-preview-action:disabled,
@@ -6724,10 +6691,32 @@ body.turbofile-shell .turbofile-theme-toggle {
 }
 
 .turbofile-image-preview-info-name {
+	position: relative;
+	min-width: 3em;
 	max-width: min(360px, 42vw);
+	padding: 0;
+	border: 0;
+	background: transparent;
+	font: inherit;
+	cursor: pointer;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+	color: var(--tf-preview-control-text);
+}
+
+.turbofile-image-preview-info-name:hover {
+	text-decoration: underline;
+}
+
+.turbofile-image-preview-info-name[data-copied] {
+	color: transparent;
+}
+
+.turbofile-image-preview-info-name[data-copied]::after {
+	content: attr(data-copied);
+	position: absolute;
+	inset: 0;
 	color: var(--tf-preview-control-text);
 }
 
@@ -6868,12 +6857,12 @@ body.turbofile-shell .turbofile-theme-toggle {
 .turbofile-workbench.is-turbofile-light .turbofile-image-preview-side,
 .turbofile-workbench.is-turbofile-dark .turbofile-image-preview-side {
 	top: auto;
-	bottom: 28px;
-	width: 156px;
-	height: 96px;
-	padding: 10px;
+	bottom: 18px;
+	width: 96px;
+	height: 60px;
+	padding: 5px;
 	border: 1px solid var(--tf-preview-border-ring);
-	border-radius: 13px;
+	border-radius: 9px;
 	background: var(--tf-preview-side-fill);
 	box-shadow: var(--tf-preview-elevated-shadow);
 	transform: none;
@@ -6916,7 +6905,7 @@ body.turbofile-shell .turbofile-theme-toggle {
 .turbofile-workbench.is-turbofile-dark .turbofile-image-preview-side img {
 	width: 100%;
 	height: 100%;
-	border-radius: 7px;
+	border-radius: 5px;
 	object-fit: contain;
 	background: var(--tf-preview-side-image-bg);
 	box-sizing: border-box;
@@ -6930,13 +6919,17 @@ body.turbofile-shell .turbofile-theme-toggle {
 	inset: auto;
 	top: 50%;
 	left: 50%;
-	width: 34px;
-	height: 34px;
+	width: 24px;
+	height: 24px;
 	border-radius: 999px;
 	color: #ffffff;
 	background: var(--tf-preview-side-icon-bg);
 	transform: translate(-50%, -50%);
 	transition: background 200ms ease;
+}
+
+.turbofile-image-preview-overlay:not(.is-in-pane) .turbofile-image-preview-side-icon .codicon {
+	font-size: 14px;
 }
 
 .vs .turbofile-workbench .turbofile-image-preview-side:hover .turbofile-image-preview-side-icon,
@@ -6961,9 +6954,9 @@ body.turbofile-shell .turbofile-theme-toggle {
 	.hc-black .turbofile-workbench .turbofile-image-preview-side,
 	.turbofile-workbench.is-turbofile-light .turbofile-image-preview-side,
 	.turbofile-workbench.is-turbofile-dark .turbofile-image-preview-side {
-		bottom: 18px;
-		width: 76px;
-		height: 76px;
+		width: 72px;
+		height: 46px;
+		padding: 4px;
 	}
 }
 
@@ -6990,6 +6983,11 @@ body.turbofile-shell .turbofile-theme-toggle {
 	height: 34px;
 	border-radius: 50%;
 	padding: 0;
+}
+
+.turbofile-workbench .turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-side-icon {
+	width: 34px;
+	height: 34px;
 }
 
 .turbofile-image-preview-overlay.is-in-pane .turbofile-image-preview-side:disabled {

@@ -3,10 +3,18 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { buildPosixHeartbeatFunction } from './turbofilePosixHeartbeat.js';
+
 /** Observes only the owned mv process: metadata renames produce no invented data throughput. */
-export function buildPosixMoveProgressFunction(): string {
+export function buildPosixMoveProgressFunction(ownedProcessGroup = false): string {
+	// An owned process group lets Bash reap the writer and report the last partial
+	// interval. Keep the self-cleaning sh observer for NAS hosts without Bash.
+	const tracked = `${buildPosixHeartbeatFunction('move')}\nrun_with_heartbeat "$@"`;
 	return [
 		'tf_run_move() {',
+		...(ownedProcessGroup ? [
+			`  if [ -r /proc/self/io ] && command -v bash >/dev/null 2>&1; then BASH_ENV=/dev/null bash --noprofile --norc -c '${tracked.replace(/'/g, "'\\''")}' _ "$@"; return $?; fi`
+		] : []),
 		'  if [ ! -r /proc/self/io ] || ! command -v awk >/dev/null 2>&1; then "$@"; return $?; fi',
 		'  tf_move_pid=; tf_move_monitor=; tf_move_owner=$$',
 		'  tf_stop_move_monitor() { if [ -n "$tf_move_monitor" ]; then kill "$tf_move_monitor" 2>/dev/null || :; wait "$tf_move_monitor" 2>/dev/null || :; tf_move_monitor=; fi; }',

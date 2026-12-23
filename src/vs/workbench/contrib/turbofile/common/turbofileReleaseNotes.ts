@@ -21,6 +21,16 @@ function change(kind: TurboFileChangeKind, title: string, text: string) {
 /** Match by installed version, even when the update feed is unavailable. */
 export const turboFileReleaseNotes: readonly ITurboFileRelease[] = [
 	{
+		version: '2.0.3',
+		date: '2026-12-23',
+		changes: [
+			change('performance', localize('turbofile.release203.title0', "传输与资源占用"), localize('turbofile.release203.change0', "文件夹和多文件任务可边传输边统计大小。根据设备资源调整并发与缓冲，减少低配置 Windows 设备的内存压力。")),
+			change('improvement', localize('turbofile.release203.title1', "传输进度"), localize('turbofile.release203.change1', "改进同设备复制、移动和中转的进度反馈。移除速度曲线，加粗进度条，保留实时速度、已传容量和预计剩余时间。")),
+			change('feature', localize('turbofile.release203.title2', "图片预览"), localize('turbofile.release203.change2', "单击底部文件名即可复制完整名称，也可以从右键菜单复制。缩小切图控件，移除顶部工具按钮的背景。")),
+			change('improvement', localize('turbofile.release203.title3', "设备管理与终端"), localize('turbofile.release203.change3', "设备卡片随窗口宽度自动排列，每行最多显示 10 台设备。终端标签直接显示设备名称。"))
+		]
+	},
+	{
 		version: '2.0.2',
 		date: '2026-12-21',
 		introduction: [

@@ -30,8 +30,7 @@ suite('TurboFileTransferProgressDialog', () => {
 		const calls = { close: 0, cancel: 0 };
 		const dialog = disposables.add(new TurboFileTransferProgressDialog(
 			() => calls.close++,
-			() => calls.cancel++,
-			speed => `${Math.round(speed)} B/s`
+			() => calls.cancel++
 		));
 		container.appendChild(dialog.element);
 		return { dialog, calls };
@@ -46,7 +45,6 @@ suite('TurboFileTransferProgressDialog', () => {
 	function data(overrides: Partial<ITurboFileTransferProgressDialogData> = {}): ITurboFileTransferProgressDialogData {
 		return {
 			metrics: getTurboFileTransferProgressView({ status: 'running', transferredBytes: 620, totalBytes: 1000, elapsedMs: 19000, speedBytesPerSecond: 100 }),
-			history: [{ elapsedMs: 18500, speedBytesPerSecond: 90 }, { elapsedMs: 19000, speedBytesPerSecond: 100 }],
 			speed: '100 B/s',
 			size: '已传输：620 B / 1000 B',
 			time: '预计剩余：3.8 秒',
@@ -57,7 +55,6 @@ suite('TurboFileTransferProgressDialog', () => {
 			detail: 'SFTP',
 			cancelable: true,
 			canceling: false,
-			theme: 'light',
 			...overrides
 		};
 	}
@@ -218,84 +215,22 @@ suite('TurboFileTransferProgressDialog', () => {
 		assert.ok(Math.abs(completed.bottom - statusbarTop) <= 1, 'Completion must retain bottom alignment');
 	});
 
-	test('the real canvas draws a blue speed line and subtle area shadow in both themes', async () => {
+	test('both themes show the speed once and align the wide progress bar with its stats', () => {
 		const { dialog } = createDialog();
-		const history = [20, 40, 65, 35, 75, 60, 85, 45].map((speed, index) => ({ elapsedMs: index * 8000, speedBytesPerSecond: speed * 1024 * 1024 }));
-		const canvas = dialog.element.querySelector<HTMLCanvasElement>('canvas')!;
+		dialog.update(data());
+		assert.strictEqual(dialog.element.querySelector('canvas'), null);
+		assert.strictEqual(dialog.element.querySelectorAll('.turbofile-transfer-progress-speed').length, 1);
 		for (const light of [true, false]) {
 			container.classList.toggle('is-turbofile-light', light);
-			dialog.update(data({ history, theme: light ? 'light' : 'dark',
-				metrics: getTurboFileTransferProgressView({ status: 'success', transferredBytes: 1000, totalBytes: 1000, elapsedMs: 56000, speedBytesPerSecond: 0 })
-			}));
-			// Let the real ResizeObserver report the chart's layout before reading canvas pixels.
-			await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-			const context = canvas.getContext('2d');
-			assert.ok(context);
-			const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-			const ratio = canvas.width / canvas.getBoundingClientRect().width;
-			const containsPlotColor = (rgb: readonly number[]): boolean => {
-				for (let y = Math.ceil(21 * ratio); y < canvas.height - 25 * ratio; y++) {
-					for (let x = Math.ceil(80 * ratio); x < canvas.width; x++) {
-						const index = (y * canvas.width + x) * 4;
-						if (pixels[index + 3] > 80 && rgb.every((value, channel) => Math.abs(pixels[index + channel] - value) <= 2)) {
-							return true;
-						}
-					}
-				}
-				return false;
-			};
-			// All measured speeds lie above this row. The shadow covers measured time only.
-			const row = Math.floor((canvas.getBoundingClientRect().height - 30) * ratio);
-			let filled = 0;
-			let sampled = 0;
-			for (let x = Math.ceil(150 * ratio); x < canvas.width - 10 * ratio; x++) {
-				const index = (row * canvas.width + x) * 4;
-				sampled++;
-				if (pixels[index + 3] > 8 && pixels[index + 3] < 80 && pixels[index + 2] > pixels[index]) {
-					filled++;
-				}
-			}
-			assert.deepStrictEqual({ light, line: containsPlotColor(light ? [0, 120, 212] : [59, 142, 234]), shaded: sampled > 100 && filled / sampled > 0.8, greenTrend: containsPlotColor(light ? [76, 127, 37] : [120, 180, 66]) }, {
-				light, line: true, shaded: true, greenTrend: false
-			});
+			container.classList.toggle('is-turbofile-dark', !light);
+			const bar = dialog.element.querySelector<HTMLElement>('[role="progressbar"]')!.getBoundingClientRect();
+			const fill = dialog.element.querySelector<HTMLElement>('.turbofile-transfer-progress-fill')!.getBoundingClientRect();
+			const stats = dialog.element.querySelector<HTMLElement>('.turbofile-transfer-progress-stats')!.getBoundingClientRect();
+			assert.strictEqual(bar.height, 18);
+			assert.strictEqual(fill.height, bar.height);
+			assert.ok(Math.abs(fill.width - bar.width * 0.62) < 1);
+			assert.ok(stats.top > bar.bottom && stats.left === bar.left && stats.right === bar.right);
 		}
-	});
-
-	test('the speed timeline grows by time, ignores completion percentage, and scrolls after 60 seconds', async () => {
-		const { dialog } = createDialog();
-		const history = [0, 15000, 30000, 45000, 60000].map(elapsedMs => ({ elapsedMs, speedBytesPerSecond: 80 * 1024 * 1024 }));
-		const render = (samples: typeof history, bytes: number, total: number | undefined, status: 'running' | 'success' = 'running') => dialog.update(data({ history: samples,
-			metrics: getTurboFileTransferProgressView({ status, transferredBytes: bytes, totalBytes: total, elapsedMs: samples[samples.length - 1].elapsedMs, speedBytesPerSecond: 80 * 1024 * 1024 })
-		}));
-		render(history, 1000, 1000, 'success');
-		await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-		const canvas = dialog.element.querySelector<HTMLCanvasElement>('canvas')!;
-		const bounds = () => {
-			const pixels = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
-			let left = canvas.width;
-			let right = -1;
-			for (let index = 0; index < pixels.length; index += 4) {
-				if (pixels[index + 3] > 8 && pixels[index + 2] > pixels[index] + 80 && pixels[index + 2] > pixels[index + 1] + 60) {
-					const x = (index / 4) % canvas.width;
-					left = Math.min(left, x);
-					right = Math.max(right, x);
-				}
-			}
-			return { left, right };
-		};
-		const full = bounds();
-		assert.ok(full.right - full.left > 100);
-		const early = [0, 1500, 3000].map(elapsedMs => ({ elapsedMs, speedBytesPerSecond: 80 * 1024 * 1024 }));
-		for (const fraction of [0.08, 0.5, undefined, 1]) {
-			render(early, fraction === undefined ? 80 : fraction * 1000, fraction === undefined ? undefined : 1000, fraction === 1 ? 'success' : 'running');
-			const line = bounds();
-			assert.ok(Math.abs((line.right - full.left) / (full.right - full.left) - 0.05) < 0.01,
-				`Three seconds should occupy 5% of the time axis at any completion percentage: ${JSON.stringify(line)}`);
-		}
-		render([60000, 75000].map(elapsedMs => ({ elapsedMs, speedBytesPerSecond: 80 * 1024 * 1024 })), 800, 1000);
-		const scrolled = bounds();
-		assert.ok(Math.abs((scrolled.left - full.left) / (full.right - full.left) - 0.75) < 0.01);
-		assert.ok(Math.abs(scrolled.right - full.right) <= 1);
 	});
 
 	test('progress motion stops for terminal, settling and canceling states', () => {

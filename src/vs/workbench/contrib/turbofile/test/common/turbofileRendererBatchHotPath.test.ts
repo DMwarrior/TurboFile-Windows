@@ -141,7 +141,7 @@ suite('TurboFileRendererBatchHotPath', () => {
 		assert.ok(ticker.includes('task.kind === \'transfer\' && task.status === \'running\''));
 		assert.ok(ticker.includes('TURBOFILE_TRANSFER_LIVE_TICK_INTERVAL_MS'));
 		assert.ok(!ticker.includes('now - task.lastProgressRenderAt < 350'));
-		assert.ok(ticker.includes("this.activePage === 'transfer' && !this.isTaskLogVisible"));
+		assert.ok(ticker.includes("if (this.activePage === 'transfer') {"));
 		assert.ok(ticker.includes('this.refreshTaskbarMetrics();'));
 		assert.ok(ticker.includes("this.activePage === 'tasks' || this.isTaskLogVisible"));
 		assert.ok(ticker.includes('this.refreshTaskLogMetrics();'));

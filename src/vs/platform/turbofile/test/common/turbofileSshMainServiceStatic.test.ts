@@ -453,13 +453,13 @@ suite('TurboFileSshMainServiceStatic', () => {
 		const remoteCopy = methodBlock(service, 'private async execRemoteCopyWithProgress', 'private async copyLocalFileWithProgress');
 		const posixCopy = functionBlock(service, 'buildPosixCopyCommand');
 
-		assert.ok(sameRemote.includes("const reportsNativeProgress = sourceType === 'directory' && !isWindowsCopy;"));
+		assert.ok(sameRemote.includes("const reportsNativeProgress = !isWindowsCopy;"));
 		assert.ok(sameRemote.includes('buildPosixCopyCommand(request.source.path, request.target.path, reportsNativeProgress)'));
 		assert.ok(!sameRemote.includes('getRemotePathContentSizeByCommand(request.source)'));
-		assert.ok(posixCopy.includes('/proc/$tf_copy_pid/io'));
-		assert.ok(posixCopy.includes('TURBOFILE_COPY_BYTES'));
+		assert.ok(posixCopy.includes("buildPosixHeartbeatFunction('copy')"));
+		assert.ok(posixCopy.includes('run_with_heartbeat tf_copy'));
 		assert.ok(remoteCopy.includes('onStderr: chunk => { control?.accept(chunk); handleNativeProgress(chunk); }'));
-		assert.ok(remoteCopy.includes('parseRemoteCopyProgressBytes'));
+		assert.ok(remoteCopy.includes('createRemoteCopyProgressReader'));
 	});
 
 	test('keeps recycle-bin deletion separate from permanent cleanup', () => {
@@ -841,7 +841,7 @@ suite('TurboFileSshMainServiceStatic', () => {
 				&& growthTiming.includes('hasPositiveProgress = true;')
 				&& growthTiming.includes('initialPollIntervalMs = TRANSFER_INITIAL_GROWTH_POLL_INTERVAL_MS')
 				&& growthTiming.includes('hasPositiveProgress ? pollIntervalMs : Math.min(pollIntervalMs, initialPollIntervalMs)'),
-			keepsExpensiveDirectoryGrowthAtTheSteadyCadence: remotePathGrowthTiming.includes('initialDelayMs, pollIntervalMs, onActivity);'),
+			keepsExpensiveDirectoryGrowthAtTheSteadyCadence: remotePathGrowthTiming.includes('initialDelayMs, pollIntervalMs, onActivity, true);'),
 			firstPositiveBypassesSteadyStateThrottle: progress.includes('const isFirstPositiveProgress = normalizedTransferred > 0')
 				&& progress.includes('!isFirstPositiveProgress && !isCompletionEvent')
 		}, {
@@ -1078,7 +1078,7 @@ suite('TurboFileSshMainServiceStatic', () => {
 			directScpPostchecksValidation: scpValidation >= 0 && scpPostcheck > scpValidation && scpPostcheck < directScp.indexOf('if (targetSize !== bytes)'),
 			sizeHelpersPropagateCancellation: remoteSize.includes('progressId?: string')
 				&& (remoteSize.match(/this\.throwIfTransferCanceled\(progressId\);/g)?.length ?? 0) >= 4
-				&& remoteSize.includes('this.getRemotePathSize(sftp, joinRemotePath(remotePath, entry.filename), progressId)')
+				&& remoteSize.includes('this.getRemotePathSize(sftp, joinRemotePath(remotePath, entry.filename), progressId, onEntry)')
 				&& remoteSizeByCommand.includes('progressId?: string')
 				&& remoteSizeByCommand.includes('buildWindowsSizeCommand(endpoint.path)')
 				&& remoteSizeByCommand.includes('buildPosixSizeCommand(endpoint.path)')
@@ -1222,7 +1222,7 @@ suite('TurboFileSshMainServiceStatic', () => {
 				&& credentialWrapper.includes('buildPortablePosixRm(activePath, false)')
 				&& credentialWrapper.includes(': cleanupCommand;'),
 			concurrentChildrenReusePreparedRoute: batchAttempt.includes("}, items, 'copy', expectedBytes, startedAt, false, preparedDirectRoute)")
-				&& concurrentBatch.includes('}, preserveDirectErrors, preparedDirectRoute);'),
+				&& concurrentBatch.includes("}, preserveDirectErrors, preparedDirectRoute, request.progressId ?? '');"),
 			singleDirectoryTarSkipsLegacyVerification: directTar.includes('preverifiedDirectRoute?: TurboFileDirectSshRoute')
 				&& directTar.includes('this.runPreparedDirectRouteAttempt(preverifiedDirectRoute'),
 			failedTopologyRouteIsForgotten: batchPlan.includes("if (attempt.route === 'direct' && selectedPreparedRoute && shouldInvalidatePreparedDirectRoute(error)) {")

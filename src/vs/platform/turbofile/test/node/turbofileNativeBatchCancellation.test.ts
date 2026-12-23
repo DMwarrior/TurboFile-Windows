@@ -22,7 +22,10 @@ interface IExecOptions {
 interface IHarness {
 	readonly calls: { command: string; input: Uint8Array; options: IExecOptions }[];
 	readonly control: TurboFileRemoteProcessControl;
+	readonly samples: number[];
+	chunks: string[];
 	guardCalls: number;
+	getBatchExpectedBytes(request: ITurboFileBatchTransferRequest, items: readonly ITurboFileBatchTransferItem[]): number;
 	abortCalls: number;
 	runSameRemoteNativeBatchTransfer(request: ITurboFileBatchTransferRequest, items: readonly ITurboFileBatchTransferItem[], operation: 'copy' | 'move', expectedBytes: number, startedAt: number): Promise<void>;
 }
@@ -31,26 +34,30 @@ interface IHarness {
 function createHarness(portable: boolean): IHarness {
 	const file = path.join(process.cwd(), 'src/vs/platform/turbofile/electron-main/turbofileSshMainService.ts');
 	const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
-	let method: string | undefined;
+	let method = '';
+	let helpers = '';
 	const visit = (node: ts.Node): void => {
-		if (ts.isMethodDeclaration(node) && node.name.getText(source) === 'runSameRemoteNativeBatchTransfer') {
-			method = node.getText(source);
+		if (ts.isMethodDeclaration(node) && ['runSameRemoteNativeBatchTransfer', 'monitorRemoteBatchNativeCopy', 'getBatchExpectedBytes'].includes(node.name.getText(source))) {
+			method += node.getText(source) + '\n';
+		}
+		if (ts.isFunctionDeclaration(node) && node.name && ['createRemoteCopyProgressReader', 'parseRemoteCopyProgressBytes'].includes(node.name.text)) {
+			helpers += node.getText(source) + '\n';
 		}
 		ts.forEachChild(node, visit);
 	};
 	visit(source);
 	assert.ok(method);
-	const code = ts.transpileModule(`class Harness {
+	const code = ts.transpileModule(`${helpers}\nconst TRANSFER_PROGRESS_EVENT_INTERVAL_MS = 500;\nclass Harness {
 		calls = []; guardCalls = 0; abortCalls = 0; control = new TurboFileRemoteProcessControl('batch-test');
-		fireTransferProgress() {} markTransferDataStarted() {} throwIfTransferCanceled() {} clearRemoteDirectoryListingCache() {}
+		samples = []; chunks = []; fireTransferProgress(request, bytes) { this.samples.push(bytes); } markTransferDataStarted() {} throwIfTransferCanceled() {} clearRemoteDirectoryListingCache() {}
 		createBatchTransferResult() {}
-		async monitorRemoteBatchNativeCopy(request, items, bytes, run) { await run(); return 0; }
+		beginTransferGrowthTiming() { return () => {}; }
 		async withDirectorySshClient(endpoint, run) { return run({}); }
 		async withOwnedRemoteProcess(client, id, run) {
 			this.guardCalls++;
 			return run(this.control, async () => { this.abortCalls++; });
 		}
-		async execRemoteWithInput(client, command, input, options) { this.calls.push({ command, input, options }); }
+		async execRemoteWithInput(client, command, input, options) { this.calls.push({ command, input, options }); for (const chunk of this.chunks) options.onStderr?.(chunk); }
 		async runRemoteMutationWithSftpFallback(endpoint, capability, id, native, fallback) { return portable ? fallback() : native(); }
 		${method}
 	}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -69,6 +76,14 @@ const request: ITurboFileBatchTransferRequest = {
 };
 
 suite('TurboFileNativeBatchCancellation', () => {
+	test('does not cap an unmeasured directory at the size of its sibling file', () => {
+		const service = createHarness(false);
+		const selection = [{ ...items[0], expectedBytes: 35942 }, { ...items[1], expectedBytes: 0 }];
+		assert.strictEqual(service.getBatchExpectedBytes(request, selection), 0);
+		assert.strictEqual(service.getBatchExpectedBytes({ ...request, expectedBytes: 100000 }, selection), 100000);
+		assert.strictEqual(service.getBatchExpectedBytes(request, [selection[0], { ...items[1], expectedBytes: 123 }]), 36065);
+	});
+
 	for (const portable of [false, true]) {
 		for (const operation of ['copy', 'move'] as const) {
 			test(`${portable ? 'portable' : 'native'} ${operation} preserves its manifest and delegates abort to the ownership guard`, async () => {
@@ -89,6 +104,16 @@ suite('TurboFileNativeBatchCancellation', () => {
 				assert.strictEqual(call.options.filterStderr?.('TURBOFILE_PROCESS_GROUP_batch-test=4321:123\nPermission denied\n'), 'Permission denied\n');
 			});
 		}
+	}
+
+	for (const operation of ['copy', 'move'] as const) {
+		test(`${operation} reports fragmented counters immediately, ignores regressions and stops at completion`, async () => {
+			const service = createHarness(false);
+			service.chunks = ['.\nTURBOFILE_COPY_BY', 'TES=128\n', 'TURBOFILE_COPY_BYTES=42\n', 'TURBOFILE_COPY_BYTES=31000000001\n'];
+			await service.runSameRemoteNativeBatchTransfer({ ...request, operation }, items, operation, 0, 0);
+			service.calls[0].options.onStderr?.('TURBOFILE_COPY_BYTES=32000000000\n');
+			assert.deepStrictEqual(service.samples, [0, 128, 31000000001, 31000000001]);
+		});
 	}
 
 	test('batch calls without a task keep the original command without a controller', async () => {

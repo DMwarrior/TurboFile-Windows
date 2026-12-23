@@ -86,7 +86,19 @@ suite('TurboFileTransferDisplay', () => {
 		]);
 	});
 
-	test('tracks a total only for exactly one ordinary file', () => {
+	test('each relay leg uses the full payload and its own speed', () => {
+		const progressSize = { size: 1024, tarBytes: 2048 };
+		const result = aggregateTurboFileTransferProgress([{
+			status: 'running', trackTotalBytes: false, progressSize, activeTransferItemIndex: 0,
+			transferItems: [{ status: 'running', progressSize, transferredBytes: 768, speedBytesPerSecond: 128 }]
+		}], 100);
+		assert.strictEqual(result.totalBytes, 1024);
+		assert.strictEqual(result.transferredBytes, 768);
+		assert.strictEqual(result.speedBytesPerSecond, 128);
+		assert.strictEqual(result.remainingMs, 2000);
+	});
+
+	test('only a single ordinary file provides an exact size to the transport', () => {
 		assert.deepStrictEqual(createTurboFileTransferSizePolicy([{ directory: false, rawSize: 4096 }]), {
 			trackTotalBytes: true,
 			totalBytes: 4096
@@ -183,6 +195,12 @@ suite('TurboFileTransferDisplay', () => {
 		display.reset();
 		assert.strictEqual(display.read('task', { ...metrics, transferredBytes: 50 }, 300).transferredBytes, 50);
 		assert.strictEqual(display.read('new-task', { ...metrics, transferredBytes: 0 }, 350).transferredBytes, 0);
+	});
+
+	test('uses a valid protocol rate until the first byte delta is available', () => {
+		for (const value of [128, 0, -5, Infinity, NaN, undefined]) {
+			assert.strictEqual(chooseDisplayTransferSpeed({ strategy: 'rsync-upload', eventSpeedBytesPerSecond: value, sampledSpeedBytesPerSecond: 0 }), value === 128 ? 128 : 0);
+		}
 	});
 
 	test('uses smoothed sampled speed for rsync display', () => {

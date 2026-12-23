@@ -11,6 +11,7 @@ import { ITurboFileBatchTransferRequest, ITurboFileBatchTransferResult, ITurboFi
 import { TurboFileDirectDataError } from '../../common/turbofileDirectRoute.js';
 import { getTurboFileTransferErrorMessage } from '../../common/turbofileTransferFailure.js';
 import { TurboFileRemoteCancellationError } from '../../common/turbofileRemoteProcessControl.js';
+import { TurboFileProgressScans } from '../../node/turbofileTransferResources.js';
 
 interface IHarness {
 	readonly transferProgressSnapshots: Map<string, { lastAt: number; lastBytes: number; strategy: string; complete?: boolean; completedItems?: number }>;
@@ -34,6 +35,7 @@ function harness(error?: Error): IHarness {
 	visit(source);
 	assert.strictEqual(methods.length, names.size);
 	const code = ts.transpileModule(`class Harness {
+		progressScans = new TurboFileProgressScans();
 		transferProgressSnapshots = new Map(); transferCancellationRequests = new Set(); transferCancelHandlers = new Map(); events = [];
 		async transferFileCore() { if (failure) { throw failure; } return { ok: true, strategy: 'local-copy', bytes: 42 }; }
 		async transferBatchCore() { return { ...await this.transferFileCore(), completed: 1, failed: 0 }; }
@@ -43,8 +45,8 @@ function harness(error?: Error): IHarness {
 		${methods.join('\n')}
 	}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 	class CanceledError extends Error { }
-	const Harness: new () => IHarness = new Function('failure', 'getTransferStrategy', 'getBatchTransferSchedulingSnapshot', 'formatTransferError', 'TurboFileTransferCanceledError', 'TRANSFER_CANCELED_MESSAGE', 'TurboFileRemoteCancellationError', `${code}; return Harness;`)(
-		error?.name === 'TurboFileTransferCanceledError' ? new CanceledError(error.message) : error,
+	const Harness: new () => IHarness = new Function('TurboFileProgressScans', 'failure', 'getTransferStrategy', 'getBatchTransferSchedulingSnapshot', 'formatTransferError', 'TurboFileTransferCanceledError', 'TRANSFER_CANCELED_MESSAGE', 'TurboFileRemoteCancellationError', `${code}; return Harness;`)(
+		TurboFileProgressScans, error?.name === 'TurboFileTransferCanceledError' ? new CanceledError(error.message) : error,
 		() => 'scp-direct', () => ({ workerLimit: 2 }), getTurboFileTransferErrorMessage, CanceledError, 'Transfer canceled.', TurboFileRemoteCancellationError
 	);
 	return new Harness();

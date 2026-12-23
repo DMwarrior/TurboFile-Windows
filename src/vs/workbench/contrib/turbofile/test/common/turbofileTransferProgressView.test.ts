@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as assert from 'assert';
-import { getTurboFileTransferProgressView, TurboFileTransferSpeedHistory, TURBOFILE_TRANSFER_SPEED_HISTORY_LIMIT } from '../../common/turbofileTransferProgressView.js';
+import { getTurboFileTransferProgressView } from '../../common/turbofileTransferProgressView.js';
 
 suite('TurboFileTransferProgressView', () => {
 	test('unknown totals preserve measured bytes, speed and elapsed time without a percentage or ETA', () => {
@@ -57,7 +57,7 @@ suite('TurboFileTransferProgressView', () => {
 		].map(view => view.remainingMs), [undefined, undefined, undefined, undefined]);
 	});
 
-	test('malformed metrics do not turn into invalid canvas coordinates or invented totals', () => {
+	test('malformed metrics clear invalid counters and omit unreliable totals and estimates', () => {
 		assert.deepStrictEqual([NaN, Infinity, -1].map(totalBytes => getTurboFileTransferProgressView({ status: 'running', transferredBytes: NaN, totalBytes, elapsedMs: -1, speedBytesPerSecond: Infinity })), Array.from({ length: 3 }, () => ({
 			status: 'running', transferredBytes: 0, totalBytes: undefined, elapsedMs: 0, speedBytesPerSecond: 0,
 			fraction: undefined, percentage: undefined, remainingMs: undefined
@@ -66,74 +66,5 @@ suite('TurboFileTransferProgressView', () => {
 
 	test('a mathematically overflowing estimate is omitted', () => {
 		assert.strictEqual(getTurboFileTransferProgressView({ status: 'running', transferredBytes: 0, totalBytes: Number.MAX_VALUE, elapsedMs: 0, speedBytesPerSecond: Number.MIN_VALUE }).remainingMs, undefined);
-	});
-});
-
-suite('TurboFileTransferSpeedHistory', () => {
-	test('unrelated renders in the same half-second retain a single cached sample', () => {
-		const history = new TurboFileTransferSpeedHistory();
-		assert.deepStrictEqual(history.read(), []);
-		history.sample('task:upload', 0, 10);
-		const first = history.read();
-		assert.deepStrictEqual([history.sample('task:upload', 499, 999), history.read() === first, history.sample('task:upload', 500, 20)], [false, true, true]);
-		assert.deepStrictEqual(history.read(), [{ elapsedMs: 0, speedBytesPerSecond: 10 }, { elapsedMs: 500, speedBytesPerSecond: 20 }]);
-	});
-
-	test('long transfers retain only the newest 120 points in chronological order', () => {
-		const history = new TurboFileTransferSpeedHistory();
-		for (let index = 0; index < 1000; index++) {
-			history.sample('task:upload', index * 500, index);
-		}
-		const points = history.read();
-		assert.deepStrictEqual({ count: points.length, first: points[0], last: points[points.length - 1] }, {
-			count: TURBOFILE_TRANSFER_SPEED_HISTORY_LIMIT,
-			first: { elapsedMs: 440000, speedBytesPerSecond: 880 },
-			last: { elapsedMs: 499500, speedBytesPerSecond: 999 }
-		});
-	});
-
-	test('long sampling gaps evict expired points instead of filling the gap with invented data', () => {
-		const history = new TurboFileTransferSpeedHistory();
-		history.sample('task:upload', 0, 10);
-		history.sample('task:upload', 500, 20);
-		history.sample('task:upload', 61000, 30);
-		assert.deepStrictEqual(history.read(), [{ elapsedMs: 61000, speedBytesPerSecond: 30 }]);
-	});
-
-	test('a new task, changed relay stage or backwards clock starts a separate curve', () => {
-		const history = new TurboFileTransferSpeedHistory();
-		history.sample('task1:download', 1000, 10);
-		history.sample('task1:upload', 1500, 20);
-		const stage = history.read();
-		history.sample('task2:upload', 2000, 30);
-		const task = history.read();
-		history.sample('task2:upload', 100, 40);
-		assert.deepStrictEqual([stage, task, history.read()], [
-			[{ elapsedMs: 1500, speedBytesPerSecond: 20 }],
-			[{ elapsedMs: 2000, speedBytesPerSecond: 30 }],
-			[{ elapsedMs: 100, speedBytesPerSecond: 40 }]
-		]);
-	});
-
-	test('invalid timestamps are ignored and invalid rates become zero without corrupting existing history', () => {
-		const history = new TurboFileTransferSpeedHistory();
-		history.sample('task:upload', 0, 10);
-		assert.deepStrictEqual([NaN, Infinity, -1].map(elapsed => history.sample('other-task:upload', elapsed, 999)), [false, false, false]);
-		history.sample('task:upload', 500, Infinity);
-		history.sample('task:upload', 1000, -1);
-		assert.deepStrictEqual(history.read(), [
-			{ elapsedMs: 0, speedBytesPerSecond: 10 },
-			{ elapsedMs: 500, speedBytesPerSecond: 0 },
-			{ elapsedMs: 1000, speedBytesPerSecond: 0 }
-		]);
-	});
-
-	test('reset releases all samples and starts a new sampling bucket', () => {
-		const history = new TurboFileTransferSpeedHistory();
-		history.sample('task:upload', 1000, 10);
-		history.reset();
-		const empty = history.read();
-		history.sample('task:upload', 1000, 20);
-		assert.deepStrictEqual([empty, history.read()], [[], [{ elapsedMs: 1000, speedBytesPerSecond: 20 }]]);
 	});
 });

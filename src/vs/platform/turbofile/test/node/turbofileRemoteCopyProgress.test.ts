@@ -9,6 +9,7 @@ import * as path from 'path';
 import { spawnSync } from 'child_process';
 import * as ts from 'typescript';
 import { ITurboFileTransferRequest, TurboFileFileType } from '../../common/turbofile.js';
+import { buildPosixHeartbeatFunction } from '../../common/turbofilePosixHeartbeat.js';
 
 interface IRemoteCopyOptions {
 	readonly onStderr: (chunk: string) => void;
@@ -25,7 +26,7 @@ interface IRemoteCopyHarness {
 	withOwnedRemoteProcess(client: object, progressId: string | undefined, run: () => Promise<void>): Promise<void>;
 	execRemote(client: object, command: string, options: IRemoteCopyOptions): Promise<void>;
 	fireTransferProgress(request: object, bytes: number, total: number): void;
-	beginTransferGrowthTiming(): () => void;
+	beginTransferGrowthTiming(id: string | undefined, probe: () => Promise<number>): () => void;
 }
 
 interface IProgressImplementation {
@@ -44,16 +45,16 @@ function loadProgressImplementation(): IProgressImplementation {
 		if (ts.isMethodDeclaration(node) && node.name.getText(source) === 'execRemoteCopyWithProgress') {
 			method = node.getText(source);
 		}
-		if (ts.isFunctionDeclaration(node) && node.name && ['parseRemoteCopyProgressBytes', 'buildPosixCopyCommand', 'quotePosixShellArg'].includes(node.name.text)) {
+		if (ts.isFunctionDeclaration(node) && node.name && ['createRemoteCopyProgressReader', 'parseRemoteCopyProgressBytes', 'buildPosixCopyCommand', 'quotePosixShellArg'].includes(node.name.text)) {
 			functions.push(node.getText(source));
 		}
 		ts.forEachChild(node, visit);
 	};
 	visit(source);
-	assert.ok(method && functions.length === 3, 'Missing remote-copy implementation');
+	assert.ok(method && functions.length === 4, 'Missing remote-copy implementation');
 	const implementation = ts.transpileModule(`${functions.join('\n')}\nclass Service { ${method} }`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-	return new Function('localize', 'getRemoteParentPath', 'TRANSFER_PROGRESS_EVENT_INTERVAL_MS', 'REMOTE_DIRECTORY_TRANSFER_INACTIVITY_TIMEOUT_MS', 'REMOTE_FILE_TRANSFER_INACTIVITY_TIMEOUT_MS', 'looksLikeWindowsPath', `${implementation}\nreturn { Service, parse: parseRemoteCopyProgressBytes, command: buildPosixCopyCommand };`)(
-		(_key: string, message: string) => message, (value: string) => path.posix.dirname(value), 250, 120000, 120000, () => false
+	return new Function('buildPosixHeartbeatFunction', 'localize', 'getRemoteParentPath', 'TRANSFER_PROGRESS_EVENT_INTERVAL_MS', 'REMOTE_DIRECTORY_TRANSFER_INACTIVITY_TIMEOUT_MS', 'REMOTE_FILE_TRANSFER_INACTIVITY_TIMEOUT_MS', 'looksLikeWindowsPath', `${implementation}\nreturn { Service, parse: parseRemoteCopyProgressBytes, command: buildPosixCopyCommand };`)(
+		buildPosixHeartbeatFunction, (_key: string, message: string) => message, (value: string) => path.posix.dirname(value), 250, 120000, 120000, () => false
 	) as IProgressImplementation;
 }
 
@@ -81,7 +82,7 @@ suite('TurboFileRemoteCopyProgress', () => {
 			}
 		};
 		service.fireTransferProgress = (_request, bytes, total) => events.push({ bytes, total });
-		service.beginTransferGrowthTiming = () => { throw new Error('Native copy must not recursively scan directories for progress.'); };
+		service.beginTransferGrowthTiming = () => () => { };
 		return { service, events };
 	}
 
@@ -156,19 +157,49 @@ suite('TurboFileRemoteCopyProgress', () => {
 	test('keeps native reflink and sparse copy with bounded process-counter sampling', () => {
 		const command = implementation.command('/source/directory', '/target/directory', true);
 		assert.ok(command.includes('cp -a --reflink=auto --sparse=always'));
-		assert.ok(command.includes('printf "%.0f\\n", m+0'));
-		assert.ok(command.includes('/proc/$tf_copy_pid/io'));
+		assert.ok(command.includes('TURBOFILE_COPY_BYTES='));
+		assert.ok(command.includes('wchar:'));
 		assert.ok(!command.includes('du ') && !command.includes('find '));
 	});
 
-	test('emits exact large counters through the generated awk program', function () {
+	test('fresh native counters suppress recursive probes', async () => {
+		const { service } = createHarness([]);
+		let probe!: () => Promise<number>;
+		service.beginTransferGrowthTiming = (_id, sample) => { probe = sample; return () => { }; };
+		service.execRemote = async (_client, _command, options) => {
+			options.onStderr('TURBOFILE_COPY_BYTES=31000000001\n');
+			assert.strictEqual(await probe(), 31000000001);
+		};
+		await service.execRemoteCopyWithProgress(request, 'native-copy', 0, 'directory', true);
+	});
+
+	test('reports exact large write counters without including read-ahead or rounded disk blocks', function () {
 		if (process.platform === 'win32') {
 			this.skip();
 		}
-		const command = implementation.command('/source/directory', '/target/directory', true);
-		const awkProgram = /tf_copy_bytes=\$\(awk '([^']+)'/.exec(command)?.[1];
-		assert.ok(awkProgram);
-		const result = spawnSync('awk', [awkProgram], { input: 'rchar: 31000000001\nwchar: 31000000000\nread_bytes: 0\nwrite_bytes: 0\n', encoding: 'utf8' });
-		assert.deepStrictEqual({ status: result.status, stdout: result.stdout, stderr: result.stderr }, { status: 0, stdout: '31000000001\n', stderr: '' });
+		const script = buildPosixHeartbeatFunction('copy').replace('< "/proc/$1/io"', '<&0');
+		const result = spawnSync('bash', ['-c', script + '\ntf_last=0; tf_bytes=0; tf_io 1; tf_emit "$tf_bytes"'], {
+			input: 'rchar: 31000000001\nwchar: 31000000000\nwrite_bytes: 31000000512\n', encoding: 'utf8'
+		});
+		assert.strictEqual(result.status, 0);
+		assert.strictEqual(implementation.parse(result.stderr), 31000000000);
+	});
+
+	test('includes the last short write after the worker exits and propagates failures', function () {
+		if (process.platform !== 'linux' || !fs.existsSync('/proc/self/io')) {
+			this.skip();
+		}
+		for (const mode of ['copy', 'move'] as const) {
+			const script = buildPosixHeartbeatFunction(mode);
+			const result = spawnSync('bash', ['-c', script + '\nwriter() { printf abc >/dev/null; sleep 0.4; printf de >/dev/null; }; run_with_heartbeat writer'], { encoding: 'utf8' });
+			assert.strictEqual(result.status, 0, result.stderr);
+			if (mode === 'copy') {
+				assert.strictEqual(implementation.parse(result.stderr), 5);
+			} else {
+				const deltas = Array.from(result.stderr.matchAll(/TURBOFILE_MOVE_DELTA=(\d+)/g), match => Number(match[1]));
+				assert.strictEqual(deltas.reduce((sum, value) => sum + value, 0), 5);
+			}
+			assert.strictEqual(spawnSync('bash', ['-c', script + '\nrun_with_heartbeat bash -c "exit 73"']).status, 73);
+		}
 	});
 });

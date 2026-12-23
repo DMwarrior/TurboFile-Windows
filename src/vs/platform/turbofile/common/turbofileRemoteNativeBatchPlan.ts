@@ -44,7 +44,6 @@ export function createPosixNativeBatchTransferPlan(items: readonly ITurboFileBat
 	const script = [
 		'set -e',
 		'target=$1',
-		'operation=$2',
 		'mkdir -p -- "$target"',
 		'sources=()',
 		'names=()',
@@ -56,29 +55,32 @@ export function createPosixNativeBatchTransferPlan(items: readonly ITurboFileBat
 		'done',
 		'if [ "$basename_batch" -eq 0 ]; then for name in "${names[@]}"; do dst="$target/$name"; if [ -e "$dst" ] || [ -L "$dst" ]; then printf \'%s\\n\' "Target already exists: $dst" >&2; exit 73; fi; done; fi',
 		'chunk_size=128',
-		'copy_args=(-a -n)',
-		"if cp --help 2>/dev/null | grep -q -- '--reflink'; then copy_args+=(--reflink=auto --sparse=always); fi",
-		buildPosixHeartbeatFunction(),
-		'copy_all() {',
-		'  local total=${#sources[@]} start index dst',
-		'  if [ "$basename_batch" -eq 1 ]; then',
-		'    for ((start=0; start<total; start+=chunk_size)); do cp "${copy_args[@]}" -- "${sources[@]:start:chunk_size}" "$target/"; printf "." >&2; done',
-		'  else',
-		'    for ((index=0; index<total; index++)); do dst="$target/${names[index]}"; cp "${copy_args[@]}" -- "${sources[index]}" "$dst"; if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then return 74; fi; if [ $(((index + 1) % 64)) -eq 0 ]; then printf "." >&2; fi; done',
-		'  fi',
-		'}',
-		'move_all() {',
-		'  local total=${#sources[@]} start index source dst',
-		'  if [ "$basename_batch" -eq 1 ]; then',
-		'    for ((start=0; start<total; start+=chunk_size)); do mv -n -- "${sources[@]:start:chunk_size}" "$target/"; for source in "${sources[@]:start:chunk_size}"; do if [ -e "$source" ] || [ -L "$source" ]; then return 74; fi; done; printf "." >&2; done',
-		'  else',
-		'    for ((index=0; index<total; index++)); do source=${sources[index]}; dst="$target/${names[index]}"; mv -n -- "$source" "$dst"; if ! { [ ! -e "$source" ] && [ ! -L "$source" ]; }; then return 74; fi; if [ $(((index + 1) % 64)) -eq 0 ]; then printf "." >&2; fi; done',
-		'  fi',
-		'}',
-		'if [ "$operation" = move ]; then run_with_heartbeat move_all; else run_with_heartbeat copy_all; fi'
+		buildPosixHeartbeatFunction('copy'),
+		...(operation === 'copy' ? [
+			'copy_args=(-a -n)',
+			"if cp --help 2>/dev/null | grep -q -- '--reflink'; then copy_args+=(--reflink=auto --sparse=always); fi",
+			'copy_all() {',
+			'  local total=${#sources[@]} start index dst',
+			'  if [ "$basename_batch" -eq 1 ]; then',
+			'    for ((start=0; start<total; start+=chunk_size)); do cp "${copy_args[@]}" -- "${sources[@]:start:chunk_size}" "$target/" || return $?; done',
+			'  else',
+			'    for ((index=0; index<total; index++)); do dst="$target/${names[index]}"; cp "${copy_args[@]}" -- "${sources[index]}" "$dst" || return $?; if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then return 74; fi; done',
+			'  fi',
+			'}',
+		] : [
+			'move_all() {',
+			'  local total=${#sources[@]} start index source dst',
+			'  if [ "$basename_batch" -eq 1 ]; then',
+			'    for ((start=0; start<total; start+=chunk_size)); do mv -n -- "${sources[@]:start:chunk_size}" "$target/" || return $?; for source in "${sources[@]:start:chunk_size}"; do if [ -e "$source" ] || [ -L "$source" ]; then return 74; fi; done; done',
+			'  else',
+			'    for ((index=0; index<total; index++)); do source=${sources[index]}; dst="$target/${names[index]}"; mv -n -- "$source" "$dst" || return $?; if ! { [ ! -e "$source" ] && [ ! -L "$source" ]; }; then return 74; fi; done',
+			'  fi',
+			'}',
+		]),
+		operation === 'copy' ? 'run_with_heartbeat copy_all' : 'run_with_heartbeat move_all'
 	].join('\n');
 	return {
-		command: `bash -lc ${quotePosixShellArg(script)} _ ${target} ${quotePosixShellArg(operation)}`,
+		command: `BASH_ENV=/dev/null bash --noprofile --norc -c ${quotePosixShellArg(script)} _ ${target}`,
 		input: createNullDelimitedBuffer(entries)
 	};
 }
