@@ -22,6 +22,30 @@ suite('TurboFile recursive folder search', () => {
 		return { controller, updates, search };
 	};
 
+	test('Linux reader keeps all user input off the shell and accepts split frames inside the root only', async () => {
+		const { search, updates } = setupSearch('中文 INDEX', true);
+		const root = "/tmp/$(echo 'hello')/data";
+		assert.ok(await search.tryLinux(process.cwd(), root, async (command, input, output) => {
+			assert.ok(!command.includes(root) && !command.includes('index'));
+			const binary = await fs.readFile(join(process.cwd(), 'resources/turbofile/search-linux-x64.gz'));
+			assert.ok(input.subarray(0, binary.length).equals(binary));
+			assert.deepStrictEqual(input.subarray(binary.length).toString().split('\0'), [root, '1000', '1', '中文 index']);
+			output(JSON.stringify(root + '/index中文.txt').slice(0, -2));
+			output('t"\n"/tmp/index中文"\nfalse\n');
+		}));
+		search.flush(true);
+		assert.strictEqual(updates[0].scanned, undefined);
+		assert.deepStrictEqual(updates.flatMap(u => u.hits), [{ name: 'index中文.txt', parent: root }]);
+	});
+
+	test('Linux reader can fall back before the first result and avoids launching after cancellation', async () => {
+		const { search, controller } = setupSearch('abc');
+		assert.strictEqual(await search.tryLinux(process.cwd(), '/home', async () => { throw new Error('noexec'); }), false);
+		assert.strictEqual(await search.tryLinux(process.cwd(), 'relative', async () => assert.fail()), false);
+		controller.abort();
+		assert.strictEqual(await search.tryLinux(process.cwd(), '/home', async () => assert.fail()), true);
+	});
+
 	test('starts at the current folder, retains duplicate names and skips junctions and hidden subtrees', async () => {
 		const { search, updates } = setupSearch('茶籽 PNG');
 		const visited: string[] = [];
@@ -34,6 +58,7 @@ suite('TurboFile recursive folder search', () => {
 		assert.deepStrictEqual(visited, ['D:\\images', 'D:\\images\\sub']);
 		assert.deepStrictEqual(updates.flatMap(update => update.hits.map(hit => hit.parent)), visited);
 		assert.ok(updates.at(-1)?.done);
+		assert.strictEqual(updates.at(-1)?.scanned, 5);
 	});
 
 	test('SFTP fallback stays below the current directory even when the root is unreadable', async () => {
@@ -130,6 +155,7 @@ suite('TurboFile recursive folder search', () => {
 				assert.ok(await search.tryWindows(process.cwd(), root));
 				assert.strictEqual(updates[0].hits.length, 1);
 				search.flush(true);
+				assert.strictEqual(updates.at(-1)?.scanned, expected.length + 2);
 				assert.deepStrictEqual(updates.flatMap(update => update.hits.map(hit => join(hit.parent, hit.name))).sort(), expected.sort());
 			} finally {
 				await fs.rm(root, { recursive: true, force: true });
@@ -174,6 +200,20 @@ suite('TurboFile recursive folder search', () => {
 			assert.strictEqual(updates[0].hits.length, 1);
 		});
 	}
+
+	test('publishes scan progress without hits and ignores duplicate, decreasing and malformed counters', async () => {
+		const { search, updates } = setupSearch('missing');
+		assert.ok(await search.tryPosix('/test', async (_, output) => {
+			output('!sca');
+			output('n:3200\n');
+			search.flush();
+			output('!scan:3200\n!scan:5\n!scan:-2\n!scan:invalid\n');
+			search.flush();
+			output('!scan:7654\nfalse\n');
+		}));
+		search.flush(true);
+		assert.deepStrictEqual(updates.map(update => [update.hits.length, update.scanned, update.done]), [[0, 3200, false], [0, 7654, true]]);
+	});
 
 	test('SSH results span chunks, validate absolute paths and fall back only before hits', async () => {
 		const { search, updates } = setupSearch('籽 png');

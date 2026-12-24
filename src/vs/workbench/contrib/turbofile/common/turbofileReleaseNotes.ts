@@ -21,6 +21,15 @@ function change(kind: TurboFileChangeKind, title: string, text: string) {
 /** Match by installed version, even when the update feed is unavailable. */
 export const turboFileReleaseNotes: readonly ITurboFileRelease[] = [
 	{
+		version: '2.0.4',
+		date: '2026-12-24',
+		changes: [
+			change('fix', localize('turbofile.release204.title0', "软链接目录"), localize('turbofile.release204.change0', "双击或按 Enter 可以进入指向目录的软链接。地址栏保留链接路径，返回上级时回到链接所在目录。修复直接输入远程链接路径时列表显示为空的问题。")),
+			change('improvement', localize('turbofile.release204.title1', "搜索窗口"), localize('turbofile.release204.change1', "左右面板可独立搜索。窗口支持拖动、调整大小和最小化，点击面板上的搜索按钮可恢复结果。默认搜索当前目录及子目录，也可选择仅搜当前目录。")),
+			change('performance', localize('turbofile.release204.title2', "文件名搜索"), localize('turbofile.release204.change2', "优化 Windows 和 Linux x64 服务器上的 Rust 搜索，边扫描边显示结果。窗口底部显示匹配数量、扫描进度和耗时。"))
+		]
+	},
+	{
 		version: '2.0.3',
 		date: '2026-12-23',
 		changes: [

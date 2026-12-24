@@ -16,7 +16,7 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { Disposable, DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableMap, DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
@@ -75,7 +75,7 @@ import { TURBOFILE_TERMINAL_ICON } from './turbofileTerminalIcon.js';
 import { turboFileWorkbenchBridge, TurboFileWorkbenchCommand, TurboFileWorkbenchPage } from './turbofileWorkbenchBridge.js';
 import { TurboFileDirectoryInflightTracker, TurboFileDirectoryLoadPurpose } from '../common/turbofileDirectoryInflight.js';
 import { showQuickLook } from './turbofileQuickLook.js';
-import { pickTurboFileName } from './turbofilePaneSearchPicker.js';
+import { ITurboFilePaneSearchPanel, SearchPick, showTurboFileSearch } from './turbofilePaneSearchPicker.js';
 import { TurboFileDirectoryPrefetchQueue } from '../common/turbofileDirectoryPrefetchQueue.js';
 import { createTurboFileCopyNames } from '../common/turbofileCopyName.js';
 import { getTurboFileDropEffect, getTurboFileRowDragEffectAllowed, resolveTurboFileDragOperation, shouldHandleTurboFilePaneDropAtPage, TurboFileDragOperation } from '../common/turbofileDragDrop.js';
@@ -913,6 +913,7 @@ export class TurboFileEditor extends EditorPane {
 	private isTaskLogVisible = false;
 	private localWindowsDevice: TurboFileDevice;
 	private readonly paneStates: Record<'left' | 'right', TurboFilePaneState>;
+	private readonly paneOpenSeq: Record<'left' | 'right', number> = { left: 0, right: 0 };
 	private readonly paneRequestSeq: Record<'left' | 'right', number> = { left: 0, right: 0 };
 	private readonly paneDoubleClickState: Record<'left' | 'right', TurboFilePaneDoubleClickState> = {
 		left: { lastAt: 0 },
@@ -956,7 +957,7 @@ export class TurboFileEditor extends EditorPane {
 	private currentInput: TurboFileEditorInput | undefined;
 	private isEditorVisible = false;
 	private readonly quickLook = this._register(new MutableDisposable<IDisposable>());
-	private readonly cancelPaneSearch = this._register(new Emitter<void>());
+	private readonly paneSearches = this._register(new DisposableMap<string, ITurboFilePaneSearchPanel & { key: string; deviceId?: string }>());
 	private aboutDialogElement: HTMLElement | undefined;
 	private readonly readerDialog = this._register(new MutableDisposable<IDisposable>());
 	private remoteDocumentLabelFormatterRegistered = false;
@@ -1250,7 +1251,6 @@ export class TurboFileEditor extends EditorPane {
 		this.isEditorVisible = visible;
 		if (!visible) {
 			this.quickLook.clear();
-			this.cancelPaneSearch.fire();
 		}
 		this.deviceMonitorView?.refresh();
 		this.syncGlobalEditorVisibility();
@@ -1269,6 +1269,9 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	override focus(): void {
+		if (this.container?.ownerDocument.activeElement?.closest('.turbofile-pane-search')) {
+			return;
+		}
 		const form = this.container?.querySelector<HTMLFormElement>(':scope > .turbofile-device-overlay > form');
 		if (!this.isDeviceFormVisible || !form) {
 			this.container?.focus();
@@ -1280,7 +1283,6 @@ export class TurboFileEditor extends EditorPane {
 	override dispose(): void {
 		this.isEditorVisible = false;
 		this.quickLook.clear();
-		this.cancelPaneSearch.fire();
 		this.finishDeviceOrderDrag();
 		const hasVisibleTurboFileEditor = this.syncGlobalEditorVisibility();
 		if (!hasVisibleTurboFileEditor) {
@@ -1397,7 +1399,9 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 		for (const child of Array.from(this.container.children)) {
-			if (child !== retainedChild) {
+			if (child.classList.contains('turbofile-pane-search')) {
+				child.toggleAttribute('hidden', !this.currentInput || child.getAttribute('data-page') !== this.currentInput.instanceId || (this.activePage !== 'transfer' && this.activePage !== 'images'));
+			} else if (child !== retainedChild) {
 				child.remove();
 			}
 		}
@@ -1559,6 +1563,9 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private handleWorkbenchKeydown(event: KeyboardEvent): void {
+		if (event.target instanceof HTMLElement && event.target.closest('.turbofile-pane-search')) {
+			return;
+		}
 		if (event.defaultPrevented || !this.isKeyboardEventFromTurboFileSurface(event.target)) {
 			return;
 		}
@@ -4442,7 +4449,7 @@ export class TurboFileEditor extends EditorPane {
 		this.appendDragOperationButton(toolbar, side);
 		this.appendPaneSortButton(toolbar, side);
 		this.appendToolbarButton(toolbar, Codicon.refresh, '刷新', () => this.refreshFileList(side), 'arrow-clockwise', undefined, 'refresh');
-		this.appendToolbarButton(toolbar, Codicon.search, localize('turbofile.findShortcut', "搜索当前目录，可包含子目录 (Ctrl+F)"), () => this.searchInPane(side), 'search', undefined, 'search');
+		this.appendToolbarButton(toolbar, Codicon.search, localize('turbofile.findShortcut', "搜索当前目录及子目录 (Ctrl+F)"), () => this.searchInPane(side), 'search', undefined, 'search');
 		this.appendToolbarButton(toolbar, Codicon.copy, '复制当前路径', () => { void this.copyPanePath(side); }, 'files', undefined, 'copy-path');
 		this.appendToolbarButton(toolbar, Codicon.fileMedia, '展开图片', () => this.openImageGrid(side), 'grid-3x3-gap', undefined, 'images');
 		this.appendToolbarButton(toolbar, side === 'left' ? Codicon.layoutSidebarLeft : Codicon.layoutSidebarRight, '在当前侧展开图片', () => this.openImageGrid(side, undefined, false, 'grid', 'pane'), undefined, undefined, 'image-pane');
@@ -5552,7 +5559,7 @@ export class TurboFileEditor extends EditorPane {
 			if (renaming) {
 				return;
 			}
-			if ((item.directory || item.parent) && this.consumeSuppressedNativeDirectoryDoubleClick(side, item.path)) {
+			if ((item.directory || item.parent || item.type === 'symlink') && this.consumeSuppressedNativeDirectoryDoubleClick(side, item.path)) {
 				return;
 			}
 			void this.openItem(side, item);
@@ -5605,7 +5612,7 @@ export class TurboFileEditor extends EditorPane {
 	}
 
 	private maybeOpenPaneDirectoryOnFastDoubleClick(side: 'left' | 'right', item: TurboFileFileItem, event: PointerEvent, renaming: boolean): void {
-		if (renaming || event.button !== 0 || !item.path || (!item.directory && !item.parent)) {
+		if (renaming || event.button !== 0 || !item.path || (!item.directory && !item.parent && item.type !== 'symlink')) {
 			return;
 		}
 
@@ -10204,7 +10211,32 @@ export class TurboFileEditor extends EditorPane {
 			return;
 		}
 
-		if (item.directory || item.parent) {
+		const openId = ++this.paneOpenSeq[side];
+		let directory = item.directory || item.parent;
+		if (item.type === 'symlink' && !this.paneStates[side].trashMode.browseItem) {
+			const device = this.getPaneDevice(side);
+			if (!device) {
+				return;
+			}
+			const requestId = this.paneRequestSeq[side];
+			const state = this.paneStates[side];
+			const isCurrent = () => this.paneOpenSeq[side] === openId && this.paneRequestSeq[side] === requestId
+				&& this.paneStates[side] === state && state.deviceId === device.id;
+			try {
+				directory = await this.sshService.isDirectoryLinkTarget(await this.toTransferEndpoint(device, item.path));
+			} catch (error) {
+				if (isCurrent()) {
+					this.statusMessage = localize('turbofile.openLinkFailed', "无法打开链接 {0}，请检查目标是否存在及访问权限。{1}", item.name, error instanceof Error ? error.message : String(error));
+					this.render();
+				}
+				return;
+			}
+			if (!isCurrent()) {
+				return;
+			}
+		}
+
+		if (directory) {
 			if (this.paneStates[side].trashMode.browseItem) {
 				await this.navigateTrashBrowseDirectory(side, item.path);
 			} else {
@@ -15950,33 +15982,71 @@ export class TurboFileEditor extends EditorPane {
 
 	private async searchInPane(side: 'left' | 'right', grid = this.paneImageGridStates[side]): Promise<void> {
 		const input = this.currentInput;
-		const state = this.paneStates[side];
-		const requestId = this.paneRequestSeq[side];
-		const items = grid ? grid.images.map(image => image.item) : state.items.filter(item => item.path && !item.parent);
-		const device = this.getPaneDevice(side);
-		const current = () => this.isEditorVisible && input === this.currentInput && state === this.paneStates[side] && state.deviceId === device?.id;
-		const folder = state.path;
-		const result = await pickTurboFileName(this.quickInputService, this.getSideLabel(side), items, device && folder && !state.trashMode.active ? async query => {
-			const endpoint = await this.toTransferEndpoint(device, folder);
-			return this.sshService.onDynamicDeviceSearch({ endpoint, windows: this.isWindowsDevice(device), showHidden: this.shouldShowHiddenFiles(), query });
-		} : undefined, this.cancelPaneSearch.event);
-		if (!result || !current() || requestId !== this.paneRequestSeq[side]) {
+		if (!input || !this.container) {
 			return;
 		}
-		if (result.scope === 'recursive') {
-			if (!device || state.trashMode.active || (grid ? !this.isImageGridSurfaceActive(grid) || grid.previewVisible : this.activePage !== 'transfer' || this.paneImageGridStates[side])) {
+		const state = this.paneStates[side];
+		const device = this.getPaneDevice(side);
+		const folder = state.path;
+		const trash = state.trashMode.active;
+		const key = JSON.stringify([side, device?.id, folder, trash, !!grid]);
+		const windowId = input.instanceId + ':' + side;
+		const existing = this.paneSearches.get(windowId);
+		if (existing && (existing.key === key || (existing.deviceId === device?.id && existing.element.classList.contains('is-minimized')))) {
+			existing.focus();
+			return;
+		}
+		const items = grid ? grid.images.map(image => image.item) : state.items.filter(item => item.path && !item.parent);
+		const close = () => this.paneSearches.deleteAndDispose(windowId);
+		const panel = showTurboFileSearch(this.container, localize('turbofile.paneSearchTitle', "{0}搜索", this.getSideLabel(side)), folder, items,
+			result => void reveal(result), close, device && folder && !trash ? async query => {
+				const endpoint = await this.toTransferEndpoint(device, folder);
+				return this.sshService.onDynamicDeviceSearch({ endpoint, windows: this.isWindowsDevice(device), showHidden: this.shouldShowHiddenFiles(), query });
+			} : undefined);
+		const cleanup = input.onWillDispose(close);
+		panel.element.dataset.page = input.instanceId;
+		this.paneSearches.set(windowId, { ...panel, key, deviceId: device?.id, dispose: () => {
+			cleanup.dispose();
+			panel.dispose();
+		} });
+		const current = () => this.isEditorVisible && input === this.currentInput && this.paneSearches.get(windowId)?.element === panel.element
+			&& state === this.paneStates[side] && state.deviceId === device?.id && state.trashMode.active === trash;
+		const reveal = async (result: SearchPick<TurboFileFileItem>) => {
+			if (!current()) {
 				return;
 			}
-			if (grid) {
+			if (grid && result.scope === 'pane' && this.isImageGridSurfaceActive(grid)) {
+				const index = grid.images.findIndex(image => image.item === result.item);
+				const body = this.getImageGridBodyElement(grid);
+				if (index < 0 || !body || grid.previewVisible) {
+					return;
+				}
+				this.setActiveImageGridState(grid);
+				const row = Math.floor(index / this.getImageGridEffectiveColumns(grid));
+				const top = Math.max(0, row * (this.getImageGridRowHeight(grid) + IMAGE_GRID_CARD_GAP) - body.clientHeight / 3);
+				this.reflowAttachedImageGridBody(body, grid, top);
+				body.scrollTop = top;
+				this.selectImageGridItem(index);
+				body.focus({ preventScroll: true });
+				return;
+			}
+			if (grid && this.isImageGridSurfaceActive(grid) && !grid.previewVisible) {
 				this.closeImageGridPage(grid);
+				grid = undefined;
 			}
-			const { parent, name } = result.hit;
-			this.setActiveFilePaneSide(side);
-			await this.refreshPane(side, { path: parent, force: true });
-			if (!current() || this.paneRequestSeq[side] !== requestId + 1 || state.error || state.trashMode.active || this.activePage !== 'transfer') {
+			if (this.activePage !== 'transfer' || this.paneImageGridStates[side]) {
 				return;
 			}
-			const match = state.items.find(item => !item.parent && item.name === name);
+			const { parent, name } = result.scope === 'recursive' ? result.hit : { parent: folder, name: result.item.name };
+			this.setActiveFilePaneSide(side);
+			if (result.scope === 'recursive' || state.path !== parent) {
+				const requestId = this.paneRequestSeq[side];
+				await this.refreshPane(side, { path: parent, force: true });
+				if (!current() || this.paneRequestSeq[side] !== requestId + 1 || state.error || this.activePage !== 'transfer') {
+					return;
+				}
+			}
+			const match = state.items.find(item => !item.parent && (result.scope === 'recursive' ? item.name === name : item.path === result.item.path));
 			if (match) {
 				this.revealPaneItem(side, match, localize('turbofile.itemRevealed', "已定位：{0}", name));
 				this.getPaneFileListElement(side)?.focus({ preventScroll: true });
@@ -15984,27 +16054,7 @@ export class TurboFileEditor extends EditorPane {
 				this.statusMessage = localize('turbofile.searchItemMissing', "当前目录已找不到 {0}，文件可能已被移动或隐藏。", name);
 				this.render();
 			}
-			return;
-		}
-		const picked = result.item;
-		if (grid) {
-			const index = grid.images.findIndex(image => image.item === picked);
-			const body = this.getImageGridBodyElement(grid);
-			if (index < 0 || !body || !this.isImageGridSurfaceActive(grid) || grid.previewVisible) {
-				return;
-			}
-			this.setActiveImageGridState(grid);
-			const row = Math.floor(index / this.getImageGridEffectiveColumns(grid));
-			const top = Math.max(0, row * (this.getImageGridRowHeight(grid) + IMAGE_GRID_CARD_GAP) - body.clientHeight / 3);
-			this.reflowAttachedImageGridBody(body, grid, top);
-			body.scrollTop = top;
-			this.selectImageGridItem(index);
-			body.focus({ preventScroll: true });
-		} else if (this.activePage === 'transfer' && !this.paneImageGridStates[side] && state.items.includes(picked)) {
-			this.setActiveFilePaneSide(side);
-			this.revealPaneItem(side, picked, localize('turbofile.itemRevealed', "已定位：{0}", picked.name));
-			this.getPaneFileListElement(side)?.focus({ preventScroll: true });
-		}
+		};
 	}
 
 	private revealPaneItem(side: 'left' | 'right', item: TurboFileFileItem, message: string): void {
@@ -17360,7 +17410,6 @@ export class TurboFileEditor extends EditorPane {
 
 	private setPaneDevice(side: 'left' | 'right', device: TurboFileDevice): void {
 		this.quickLook.clear();
-		this.cancelPaneSearch.fire();
 		const state = this.paneStates[side];
 		if (state.trashMode.active) {
 			state.trashMode = leaveTurboFileTrashView();

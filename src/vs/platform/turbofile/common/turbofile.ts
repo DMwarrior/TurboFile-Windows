@@ -38,6 +38,7 @@ export interface ITurboFileSshService {
 	statRemoteEntries(options: ITurboFileSshConnectionOptions, directoryPath: string, names: readonly string[]): Promise<ITurboFileEntryStat[]>;
 	listLocalDirectory(path: string, refresh?: boolean): Promise<ITurboFileDirectoryListing>;
 	listLocalDirectoryNames(path: string, refresh?: boolean): Promise<ITurboFileDirectoryListing>;
+	isDirectoryLinkTarget(endpoint: ITurboFileTransferEndpoint): Promise<boolean>;
 	statLocalEntries(directoryPath: string, names: readonly string[]): Promise<ITurboFileEntryStat[]>;
 	normalizeLocalWindowsPaths(paths: readonly string[]): Promise<string[]>;
 	/**
@@ -164,6 +165,8 @@ export interface ITurboFileDeviceSearchHit {
 }
 
 export interface ITurboFileDeviceSearchUpdate {
+	/** Visible file and directory names examined so far, including non-matches. */
+	readonly scanned?: number;
 	readonly hits: readonly ITurboFileDeviceSearchHit[];
 	readonly done: boolean;
 	readonly limited?: boolean;

@@ -181,6 +181,16 @@ suite('TurboFileSshMainServiceStatic', () => {
 		assert.ok(service.includes('progressId: request.progressId'));
 	});
 
+	test('directory listings follow only the requested link and keep child links intact', () => {
+		const service = fs.readFileSync(servicePath(), 'utf8');
+		const commands = methodBlock(service, 'function buildPosixFastDirectoryListCommand', 'function buildPosixStatEntriesCommand');
+		assert.strictEqual(commands.match(/find -H /g)?.length, 2);
+		assert.ok(!commands.includes('find -L'));
+		const resolveLink = methodBlock(service, 'async isDirectoryLinkTarget', 'async statLocalEntries');
+		assert.ok(resolveLink.includes('fsp.stat(endpoint.path)'));
+		assert.ok(resolveLink.includes('this.remoteStat(sftp, endpoint.path)'));
+	});
+
 	test('lists local directory names without per-entry lstat', () => {
 		const service = fs.readFileSync(servicePath(), 'utf8');
 		const namesIndex = service.indexOf('async listLocalDirectoryNames');

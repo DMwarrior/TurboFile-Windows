@@ -167,7 +167,7 @@ export function showTurboFileShortcutGuide(owner: Document, onClose: () => void)
 	card(Codicon.openPreview, localize('turbofile.keys.preview', "快速预览"), localize('turbofile.keys.space', "空格"),
 		localize('turbofile.keys.previewHint', "选中项目后按空格预览，再按一次关闭。"));
 	card(Codicon.search, localize('turbofile.keys.search', "搜索文件"), 'Ctrl+F',
-		localize('turbofile.keys.searchHint', "输入部分名称搜索，可选择包含子目录。"));
+		localize('turbofile.keys.searchHint', "默认搜索当前目录及子目录，也可选择仅当前目录。点 − 隐藏，重新点击搜索可恢复。点 × 关闭。"));
 	card(Codicon.location, localize('turbofile.keys.path', "跳转到目录"), 'Ctrl+L',
 		localize('turbofile.keys.pathHint', "在文件列表中按 Ctrl + L 编辑路径。输入或粘贴目标路径后，按 Enter 跳转。"));
 	card(Codicon.edit, localize('turbofile.keys.rename', "重命名"), 'F2',

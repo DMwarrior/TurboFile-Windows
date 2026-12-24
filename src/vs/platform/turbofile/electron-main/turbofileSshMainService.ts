@@ -15,7 +15,7 @@ import { connect as connectTcp, Socket } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { deflateSync } from 'node:zlib';
 import { app, BrowserWindow, clipboard, nativeImage, protocol } from 'electron';
-import { CancellationToken } from '../../../base/common/cancellation.js';
+import { CancellationToken, CancellationTokenSource } from '../../../base/common/cancellation.js';
 import { VSBuffer } from '../../../base/common/buffer.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { IDisposable } from '../../../base/common/lifecycle.js';
@@ -968,6 +968,26 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 		if (!endpoint.connection) {
 			throw new Error('Missing SSH connection');
 		}
+		const canExec = !windows && endpoint.preferredProtocol !== 'sftp' && !isTurboFileSftpHome(endpoint.connection, '/home');
+		// A directory that is already open normally has an authenticated connection.
+		// Lease it for one independent exec channel; never close the shared client on cancellation.
+		const session = canExec ? this.readyDirectorySftpSessions.get(this.getDirectorySftpSessionKey(endpoint.connection)) : undefined;
+		if (session && !session.closed && this.directorySftpSessionGenerations.isCurrent(session.key, session.generation)) {
+			const lease = this.leaseDirectorySftpSession(session);
+			const source = new CancellationTokenSource();
+			const cancel = () => source.cancel();
+			search.signal.addEventListener('abort', cancel, { once: true });
+			try {
+				if (await search.tryLinux(app?.getAppPath(), endpoint.path, (command, input, onStdout) =>
+					this.execRemote(session.client, command, { input, onStdout, token: source.token, inactivityTimeoutMs: 15000 }))) {
+					return;
+				}
+			} finally {
+				search.signal.removeEventListener('abort', cancel);
+				source.dispose();
+				lease.release();
+			}
+		}
 		const config = await this.createConnectConfig(endpoint.connection);
 		if (!config.ok) {
 			throw new Error(config.message);
@@ -977,10 +997,14 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			search.signal.addEventListener('abort', () => created.end(), { once: true });
 		}, () => search.stopped);
 		try {
-			if (!windows && endpoint.preferredProtocol !== 'sftp' && !isTurboFileSftpHome(endpoint.connection, '/home')) {
+			if (canExec) {
+				const execute = (command: string, input: Buffer, onStdout: (chunk: string) => void) =>
+					this.execRemote(client, command, { input, onStdout, inactivityTimeoutMs: 15000 });
+				if ((!session || session.closed) && await search.tryLinux(app?.getAppPath(), endpoint.path, execute)) {
+					return;
+				}
 				const command = 'python3 -I -B -S -u -c ' + quotePosixShellArg(turboFilePosixSearchScript);
-				const complete = await search.tryPosix(endpoint.path, (input, onStdout) =>
-					this.execRemote(client, command, { input, onStdout, inactivityTimeoutMs: 15000 }));
+				const complete = await search.tryPosix(endpoint.path, (input, onStdout) => execute(command, input, onStdout));
 				if (complete) {
 					return;
 				}
@@ -1323,6 +1347,14 @@ export class TurboFileSshMainService implements ITurboFileSshService {
 			path,
 			entries: entries.sort(compareFileEntries)
 		};
+	}
+
+	// Resolve only the link being opened. Listings and file operations must keep the link identity.
+	async isDirectoryLinkTarget(endpoint: ITurboFileTransferEndpoint): Promise<boolean> {
+		if (endpoint.kind === 'local') {
+			return (await fsp.stat(endpoint.path)).isDirectory();
+		}
+		return this.withDirectorySftp(endpoint, async sftp => (await this.remoteStat(sftp, endpoint.path)).isDirectory());
 	}
 
 	async statLocalEntries(directoryPath: string, names: readonly string[]): Promise<ITurboFileEntryStat[]> {
@@ -17235,9 +17267,10 @@ function buildPosixHumanSizeCommand(path: string): string {
 	return `du -sh -- ${quotedPath} 2>/dev/null | awk 'NR==1 {print $1; exit}'`;
 }
 
+// Follow only the requested root. Reject dangling links and files instead of caching an empty listing.
 function buildPosixFastDirectoryListCommand(path: string): string {
 	const quotedPath = quotePosixShellArg(path);
-	return `LC_ALL=C find ${quotedPath} -mindepth 1 -maxdepth 1 -printf '%f\\0%y\\0%s\\0%T@\\0'`;
+	return `[ -d ${quotedPath} ] && LC_ALL=C find -H ${quotedPath} -mindepth 1 -maxdepth 1 -printf '%f\\0%y\\0%s\\0%T@\\0'`;
 }
 
 // Names + type only. `%y` is resolved from the directory entry's d_type on common filesystems, so
@@ -17245,7 +17278,7 @@ function buildPosixFastDirectoryListCommand(path: string): string {
 // thousands of entries. Size and modified time are filled in lazily for visible rows afterwards.
 function buildPosixNamesAndTypesListCommand(path: string): string {
 	const quotedPath = quotePosixShellArg(path);
-	return `LC_ALL=C find ${quotedPath} -mindepth 1 -maxdepth 1 -printf '%f\\0%y\\0'`;
+	return `[ -d ${quotedPath} ] && LC_ALL=C find -H ${quotedPath} -mindepth 1 -maxdepth 1 -printf '%f\\0%y\\0'`;
 }
 
 // Size + modified time for specific entries in one round trip. Names are passed relative to the

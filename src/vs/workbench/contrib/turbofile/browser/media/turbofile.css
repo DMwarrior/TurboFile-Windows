@@ -7091,3 +7091,210 @@ body.turbofile-shell .turbofile-theme-toggle {
 	.turbofile-journal > .turbofile-task-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 	.turbofile-journal-record { grid-template-columns: minmax(0, 1fr); }
 }
+
+.turbofile-workbench .turbofile-pane-search[hidden],
+.turbofile-workbench .turbofile-pane-search.is-minimized {
+	display: none;
+}
+
+.turbofile-workbench .turbofile-pane-search.is-front {
+	z-index: 61;
+}
+
+.turbofile-workbench .turbofile-pane-search {
+	position: absolute;
+	z-index: 60;
+	left: var(--search-x, 50%);
+	top: var(--search-y, 50%);
+	transform: translate(calc(0% - var(--search-x, 50%)), calc(0% - var(--search-y, 50%)));
+	--search-surface: var(--tf-file-surface, var(--tf-surface));
+	display: flex;
+	flex-direction: column;
+	box-sizing: border-box;
+	width: min(920px, max(49%, 740px), 94%);
+	height: min(800px, 84%);
+	max-width: 100%;
+	max-height: 100%;
+	color: var(--tf-text);
+	background: var(--search-surface);
+	border: 1px solid var(--tf-border);
+	border-radius: 10px;
+	box-shadow: 0 12px 42px rgb(0 0 0 / 24%);
+	overflow: hidden;
+}
+
+.turbofile-pane-search .tf-search-header {
+	cursor: move;
+	touch-action: none;
+	user-select: none;
+}
+
+.turbofile-pane-search .tf-search-header,
+.turbofile-pane-search .tf-search-controls,
+.turbofile-pane-search .tf-search-footer,
+.turbofile-pane-search .tf-search-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 16px;
+}
+
+.turbofile-pane-search .tf-search-header strong {
+	white-space: nowrap;
+}
+
+.turbofile-pane-search .tf-search-header .tf-search-path,
+.turbofile-pane-search .tf-search-info,
+.turbofile-pane-search input {
+	flex: 1;
+	min-width: 0;
+}
+
+.turbofile-pane-search .tf-search-controls {
+	padding-block: 0 12px;
+}
+
+.turbofile-pane-search input,
+.turbofile-pane-search select {
+	box-sizing: border-box;
+	height: 36px;
+	padding-inline: 10px;
+	border-radius: 5px;
+	border: 1px solid var(--tf-border);
+	color: var(--tf-text);
+	background: var(--search-surface);
+	font: inherit;
+}
+
+.turbofile-pane-search select {
+	max-width: 48%;
+	cursor: pointer;
+}
+
+.turbofile-pane-search button.codicon {
+	width: 28px;
+	height: 28px;
+	border: none;
+	border-radius: 5px;
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+}
+
+.turbofile-pane-search button:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+
+.turbofile-pane-search .tf-search-results {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	overscroll-behavior: contain;
+	background: var(--search-surface);
+	border-block: 1px solid var(--tf-border);
+}
+
+.turbofile-pane-search .tf-search-row {
+	cursor: pointer;
+	justify-content: space-between;
+	line-height: 20px;
+}
+
+.turbofile-pane-search .tf-search-row span,
+.turbofile-pane-search .tf-search-path,
+.turbofile-pane-search .tf-search-info [role="status"] {
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+.turbofile-pane-search .tf-search-info {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 2px 16px;
+	align-items: center;
+	font-variant-numeric: tabular-nums;
+}
+
+.turbofile-pane-search .tf-search-info span:empty {
+	display: none;
+}
+
+.turbofile-pane-search .tf-search-footer {
+	position: relative;
+	overflow: hidden;
+}
+
+.turbofile-pane-search .tf-search-footer.is-searching::before {
+	content: "";
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 30%;
+	height: 2px;
+	background: var(--tf-brand-blue);
+	animation: tf-search-progress 1.6s ease-in-out infinite alternate;
+}
+
+@keyframes tf-search-progress {
+	to { transform: translateX(233.33%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.turbofile-pane-search .tf-search-footer.is-searching::before {
+		animation: none;
+		width: 100%;
+	}
+}
+
+.turbofile-pane-search .tf-search-row .tf-search-path {
+	max-width: 55%;
+	flex-shrink: 2;
+}
+
+.turbofile-pane-search .tf-search-footer,
+.turbofile-pane-search .tf-search-path {
+	color: var(--tf-text-muted);
+	font-size: 0.92em;
+}
+
+.turbofile-pane-search button:not(:disabled):hover,
+.turbofile-pane-search .tf-search-row:hover {
+	background: var(--tf-surface-muted);
+}
+
+.turbofile-pane-search .tf-search-row[aria-selected="true"] {
+	background: color-mix(in srgb, var(--tf-brand-blue) 18%, var(--search-surface));
+}
+
+.turbofile-pane-search .tf-search-resize {
+	position: absolute;
+	width: 6px;
+	height: 6px;
+	touch-action: none;
+}
+
+.turbofile-pane-search .tf-search-resize[data-edge^="n"] { top: 0; }
+.turbofile-pane-search .tf-search-resize[data-edge^="s"] { bottom: 0; }
+.turbofile-pane-search .tf-search-resize[data-edge$="w"] { left: 0; }
+.turbofile-pane-search .tf-search-resize[data-edge$="e"] { right: 0; }
+
+.turbofile-pane-search .tf-search-resize[data-edge="n"],
+.turbofile-pane-search .tf-search-resize[data-edge="s"] {
+	left: 10px;
+	right: 10px;
+	width: auto;
+}
+
+.turbofile-pane-search .tf-search-resize[data-edge="w"],
+.turbofile-pane-search .tf-search-resize[data-edge="e"] {
+	top: 10px;
+	bottom: 10px;
+	height: auto;
+}
+
+.turbofile-pane-search .tf-search-resize:is([data-edge="nw"], [data-edge="ne"], [data-edge="sw"], [data-edge="se"]) {
+	width: 11px;
+	height: 11px;
+}

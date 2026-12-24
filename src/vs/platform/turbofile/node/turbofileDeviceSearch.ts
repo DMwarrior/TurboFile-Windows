@@ -4,8 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { spawn } from 'child_process';
+import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
-import { posix, win32 } from '../../../base/common/path.js';
+import { isAbsolute, join, posix, win32 } from '../../../base/common/path.js';
 import type { ITurboFileDeviceSearchHit, ITurboFileDeviceSearchUpdate } from '../common/turbofile.js';
 import { rankTurboFileName, turboFileSearchQuery } from '../common/turbofileNameMatch.js';
 
@@ -35,11 +36,12 @@ def matches(name):
     return True
 stack = [current]
 skipped = False
+scanned = 0
 beat = time.monotonic()
 while stack and limit:
     parent = stack.pop()
-    if time.monotonic() - beat > 0.5:
-        print("")
+    if time.monotonic() - beat > 0.3:
+        print("!scan:", scanned, sep="")
         beat = time.monotonic()
     try:
         with os.scandir(parent) as entries:
@@ -51,6 +53,10 @@ while stack and limit:
                     continue
                 if name.startswith(".turbofile-trash-") or entry.path in skip:
                     continue
+                scanned += 1
+                if scanned % 2048 == 0 and time.monotonic() - beat > 0.3:
+                    print("!scan:", scanned, sep="")
+                    beat = time.monotonic()
                 if matches(name):
                     print(json.dumps(entry.path))
                     limit -= 1
@@ -62,6 +68,7 @@ while stack and limit:
         if parent == current:
             raise
         skipped = True
+print("!scan:", scanned, sep="")
 print(json.dumps(skipped))
 `;
 
@@ -82,6 +89,8 @@ export class TurboFileDeviceSearch {
 	private readonly words: string[];
 	private pending: ITurboFileDeviceSearchHit[] = [];
 	private count = 0;
+	private scanned: number | undefined;
+	private publishedScan = 0;
 	private lastFlush = 0;
 	private skipped = false;
 	private readonly nativeHits = new Set<string>();
@@ -141,6 +150,8 @@ export class TurboFileDeviceSearch {
 					} else if (!header || done) {
 						stop();
 						return;
+					} else if (this.readProgress(frame)) {
+						continue;
 					} else if (frame === '!done:' + this.nativeHits.size || frame === '!partial:' + this.nativeHits.size) {
 						this.skipped = frame.startsWith('!partial:');
 						done = true;
@@ -161,6 +172,40 @@ export class TurboFileDeviceSearch {
 		}).catch(() => false);
 	}
 
+	/** Send a static musl reader and its request in one channel. No persistent remote installation. */
+	async tryLinux(appRoot: string | undefined, current: string, execute: (command: string, input: Buffer, output: (chunk: string) => void) => Promise<void>): Promise<boolean> {
+		if (this.stopped) {
+			return true;
+		}
+		const query = this.words.join(' ');
+		if (!appRoot || !isAbsolute(appRoot) || !posix.isAbsolute(current) || current.includes('\0') || query.includes('\0') || !current.isWellFormed() || !query.isWellFormed()) {
+			return false;
+		}
+		const root = posix.normalize(current);
+		const request = Buffer.from([root, resultLimit, Number(this.showHidden), query].join('\0'));
+		if (request.length >= 1024 * 1024) {
+			return false;
+		}
+		const binary = await fs.readFile(join(appRoot, 'resources', 'turbofile', 'search-linux-x64.gz')).catch(() => undefined);
+		if (!binary || this.stopped) {
+			return this.stopped;
+		}
+		// Only the packaged binary length and digest enter shell syntax. Keep all paths and keywords on stdin.
+		const digest = createHash('sha256').update(binary).digest('hex');
+		const command = `set -e
+[ "$(uname -sm)" = "Linux x86_64" ] || exit 1
+umask 077
+d=$(mktemp -d /tmp/turbofile-search.XXXXXXXXXX)
+trap 'rm -f "$d/reader.gz" "$d/reader"; rmdir "$d"' EXIT
+trap 'exit 1' HUP INT TERM
+head -c ${binary.length} > "$d/reader.gz"
+echo "${digest}  $d/reader.gz" | sha256sum -c - >/dev/null
+gzip -dc "$d/reader.gz" > "$d/reader"
+chmod 700 "$d/reader"
+nice -n 10 "$d/reader"`;
+		return this.readPosixResults(root, output => execute(command, Buffer.concat([binary, request]), output));
+	}
+
 	/** Fall back to SFTP only before any results have been delivered. */
 	async tryPosix(current: string, execute: (input: Buffer, output: (chunk: string) => void) => Promise<void>): Promise<boolean> {
 		if (this.stopped) {
@@ -170,19 +215,23 @@ export class TurboFileDeviceSearch {
 			return false;
 		}
 		const root = posix.normalize(current);
-		const prefix = root.endsWith('/') ? root : root + '/';
 		const input = Buffer.from(JSON.stringify([this.words, this.showHidden, resultLimit, root, [...virtualRoots]]));
+		return this.readPosixResults(root, output => execute(input, output));
+	}
+
+	private async readPosixResults(root: string, execute: (output: (chunk: string) => void) => Promise<void>): Promise<boolean> {
+		const prefix = root.endsWith('/') ? root : root + '/';
 		let tail = '';
 		let complete = false;
 		try {
-			await execute(input, chunk => {
+			await execute(chunk => {
 				const lines = (tail + chunk).split('\n');
 				tail = lines.pop()!;
 				if (tail.length > 65536) {
 					tail = '';
 				}
 				for (const line of lines) {
-					if (!line || this.stopped) {
+					if (!line || this.readProgress(line) || this.stopped) {
 						continue;
 					}
 					let value: unknown;
@@ -210,6 +259,17 @@ export class TurboFileDeviceSearch {
 		return complete || this.stopped || this.count > 0;
 	}
 
+	private readProgress(frame: string): boolean {
+		if (!frame.startsWith('!scan:')) {
+			return false;
+		}
+		const scanned = Number(frame.slice(6));
+		if (Number.isSafeInteger(scanned) && scanned >= 0) {
+			this.scanned = Math.max(this.scanned ?? 0, scanned);
+		}
+		return true;
+	}
+
 	visit(parent: string, name: string): void {
 		if (this.stopped || rankTurboFileName(name.toLowerCase(), this.words) >= 4 || (this.nativeHits.size && this.nativeHits.has(win32.join(parent, name)))) {
 			return;
@@ -222,8 +282,11 @@ export class TurboFileDeviceSearch {
 	}
 
 	flush(done = false, error?: string): void {
-		if (!this.signal.aborted && (done || this.pending.length)) {
-			this.publish({ hits: this.pending, done, limited: this.count >= resultLimit, skipped: this.skipped, error });
+		// Hits can arrive before the reader's first counter. Never infer scanned names from hits.
+		const scanned = this.scanned !== undefined && this.scanned >= this.count ? this.scanned : undefined;
+		if (!this.signal.aborted && (done || this.pending.length || (scanned !== undefined && scanned > this.publishedScan))) {
+			this.publishedScan = scanned ?? this.publishedScan;
+			this.publish({ hits: this.pending, scanned, done, limited: this.count >= resultLimit, skipped: this.skipped, error });
 			this.lastFlush = Date.now();
 			this.pending = [];
 		}
@@ -237,6 +300,7 @@ export class TurboFileDeviceSearch {
 		}
 		const root = path.normalize(current);
 		const stack = [root];
+		this.scanned = 0;
 		const scan = async (directory: string) => {
 			let entries: readonly ISearchEntry[];
 			try {
@@ -273,6 +337,7 @@ export class TurboFileDeviceSearch {
 				if (!windows && directory === '/' && virtualRoots.has('/' + name)) {
 					continue;
 				}
+				this.scanned = (this.scanned ?? 0) + 1;
 				this.visit(directory, name);
 				if (!entry.isDirectory() || entry.isSymbolicLink()) {
 					continue;
